@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -24,6 +26,9 @@ import (
 var licenseText string
 
 // --- Constants ---
+
+// clientUserAgent uniquely identifies this client to endpoints.
+const clientUserAgent = "crlfe-swing/0.1 (+https://github.com/crlfe/swing)"
 
 // maxFileSize is the size guard enforced by readTextFile, so it applies to
 // every tool that loads a file: read_file, read_block, grep_files and
@@ -104,7 +109,14 @@ type ChatRequest struct {
 	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
 }
 
+type ChatStreamError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+}
+
 type ChatStreamChunk struct {
+	Error   *ChatStreamError `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content          string     `json:"content"`
@@ -346,6 +358,28 @@ type Config struct {
 	Model           string
 	ReasoningEffort string
 	LogDir          string
+	SessionID       string
+}
+
+// newSessionID returns a stable identifier for this conversation. This is
+// sometimes supported by endpoints to improve routing and caching behaviors.
+func newSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("bootstrap-%d", time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%x", b)
+}
+
+// isDomainOrSubdomain tests whether url's host is within the domain.
+func isDomainOrSubdomain(baseURL, domain string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	domain = strings.ToLower(domain)
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 // No client timeout: a streamed turn can stay open for minutes, and the
@@ -1321,6 +1355,10 @@ func callEndpointStreaming(ctx context.Context, cfg Config, messages []Message, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	req.Header.Set("User-Agent", clientUserAgent)
+	if isDomainOrSubdomain(cfg.BaseURL, "opencode.ai") {
+		req.Header.Set("X-Opencode-Session", cfg.SessionID)
+	}
 
 	fmt.Print("\033[33mWaiting...\033[0m ")
 	resp, err := httpClient.Do(req)
@@ -1399,8 +1437,10 @@ func callEndpointStreaming(ctx context.Context, cfg Config, messages []Message, 
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "data: ") {
-			data := strings.TrimPrefix(line, "data: ")
+		// SSE allows the space after "data:" to be omitted, and some gateways
+		// send CRLF line endings, leaving a trailing '\r' on the payload.
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data == "[DONE]" {
 				break
 			}
@@ -1408,6 +1448,22 @@ func callEndpointStreaming(ctx context.Context, cfg Config, messages []Message, 
 			var chunk ChatStreamChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
+			}
+
+			// An error can arrive as an SSE payload instead of an HTTP status,
+			// especially from gateways enforcing auth or usage limits.
+			if chunk.Error != nil {
+				detail := chunk.Error.Message
+				if detail == "" {
+					detail = chunk.Error.Type
+				}
+				if detail == "" && chunk.Error.Code != nil {
+					detail = fmt.Sprintf("%v", chunk.Error.Code)
+				}
+				if detail == "" {
+					detail = "unknown error"
+				}
+				return assistantMsg, fmt.Errorf("API stream error: %s", detail)
 			}
 
 			if len(chunk.Choices) == 0 {
@@ -1501,6 +1557,13 @@ func callEndpointStreaming(ctx context.Context, cfg Config, messages []Message, 
 		return assistantMsg, fmt.Errorf("error reading stream: %v", err)
 	}
 
+	// A stream that produced neither text nor tool calls leaves an empty
+	// assistant message that some endpoints reject on the following turn.
+	// Surface it as an error instead of silently appending it to the history.
+	if _, hasText := trailingText(assistantMsg); !hasText && len(assistantMsg.ToolCalls) == 0 {
+		return assistantMsg, fmt.Errorf("API returned an empty response (no content or tool calls)")
+	}
+
 	return assistantMsg, nil
 }
 
@@ -1552,6 +1615,7 @@ func main() {
 		APIKey:          os.Getenv("OPENAI_API_KEY"),
 		Model:           os.Getenv("OPENAI_MODEL"),
 		ReasoningEffort: os.Getenv("OPENAI_REASONING_EFFORT"),
+		SessionID:       newSessionID(),
 	}
 
 	args := os.Args[1:]
