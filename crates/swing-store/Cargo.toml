@@ -1,0 +1,12 @@
+[package]
+name = "swing-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ureq.workspace = true

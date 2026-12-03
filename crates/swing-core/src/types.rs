@@ -158,6 +158,13 @@ pub enum FsResult {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StoreStatus {
+    pub bootstrapped: bool,
+    pub store_paths: u64,
+    pub nix_version: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Request {
     CreateContainer(ContainerSpec),
     DestroyContainer {
@@ -176,6 +183,8 @@ pub enum Request {
         container: String,
         paths: Vec<String>,
     },
+    Bootstrap,
+    StoreStatus,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -187,6 +196,7 @@ pub enum Response {
     ExecStarted { pid: u32 },
     ExecExit { code: i32 },
     Promoted { paths: Vec<String> },
+    StoreStatus(StoreStatus),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

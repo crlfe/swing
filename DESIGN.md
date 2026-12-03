@@ -225,16 +225,23 @@ keep their baked-in `/nix/store/...` prefixes; no rewriting.
 
 ### 6.2 Layers
 
-Each container gets a private overlay covering the **entire** `/nix` tree —
-store, `var/nix/db`, and `var/nix/log` together. Lower: base (read-only).
-Upper: a per-container directory, discarded unless promoted.
+Each container gets a private session tree at `run/<id>/nix`, bound at `/nix`.
+It is materialized from base when the container starts:
 
-Overlay implementation: bwrap `--overlay-src`/`--overlay` where the kernel
-supports unprivileged overlayfs (≥ 5.11), otherwise `fuse-overlayfs`. Both are
-established before bwrap starts, or via bwrap's overlay options if available.
+- `store/`: hardlinks of every base store path. Store paths are immutable, so
+  sharing inodes is safe.
+- `var/`: a real copy of the base database, logs, profiles, and GC roots,
+  because Nix mutates these in place.
 
-Keeping the DB in the same upper as store writes is deliberate: a shared DB over
-an overlaid store produces "path exists but is not registered" failures.
+The session is discarded on teardown. Keeping store and database in the same
+writable tree avoids the "path exists but is not registered" failure mode of a
+shared DB over a different store.
+
+This is a deliberate P1 implementation choice. Overlayfs inside the sandbox is
+not available: bwrap drops all capabilities before exec, bwrap 0.9 has no
+`--overlay`, and `/dev/fuse` is not present in the target environments. An
+overlay-backed session store is a later optimization for large stores; the
+hardlink farm costs O(store paths) per container start.
 
 Nix configuration inside containers:
 
@@ -264,21 +271,23 @@ skips the download.
 
 ### 6.4 Promotion
 
-Promotion moves paths from a container's overlay into base.
+Promotion moves paths from a container's session store into base.
 
-1. The container (via supervisor) sends `Promote { paths, closure }`.
+1. The caller sends `Promote { container, paths }` to the supervisor.
 2. Validation:
-   - every path exists in that container's upper;
+   - every path exists in that container's session store;
    - no path already exists in base with different content (content addressing
      makes this a corruption signal, not a conflict);
    - the path is inside `/nix/store` and has a valid store-path form.
-3. Transfer uses `nix-store --export` inside the container and
-   `nix-store --import` into base. Import writes the DB entries, so base stays
-   consistent without hand-editing the DB.
+3. Transfer runs two short-lived bwrap helpers: `nix-store --export` with the
+   session bound at `/nix`, then `nix-store --import` with base bound at `/nix`.
+   Import writes the DB entries, so base stays consistent without hand-editing
+   the DB.
 4. Every promotion is recorded as an event, accepted or rejected.
 
-P1 rejects any promotion that would replace an existing base store path. Gate
-hooks (tests, approvals, signatures) attach at step 2 later.
+P1 rejects any promotion that would replace an existing base store path. All
+promotions are logged as events. Gate hooks (tests, approvals, signatures)
+attach at step 2 later.
 
 ### 6.5 VM images
 

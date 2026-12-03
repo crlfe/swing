@@ -9,15 +9,18 @@ companion: how to build, run, and test the current prototype.
 
 ## Status
 
-Prototype 1, milestone M0: control plane skeleton.
+Prototype 1, milestone M1: control plane and Nix store.
 
 - Rust backend (`swing`), HTTP control plane with token auth, SSE events.
 - `swing-supervisor` and `swing-executor` speaking a framed protocol.
 - Container lifecycle, command execution with streamed output, and a
   capability-based filesystem API.
-- Preact web UI: create/destroy containers, run commands, browse and edit files.
+- Swing-managed Nix store: bootstrap from the official Nix binary tarball,
+  per-container session stores, and explicit promotion into the base store.
+- Preact web UI: create/destroy containers, run commands, browse and edit
+  files, bootstrap the store, and promote paths.
 
-Not yet: Nix store bootstrap and promotion (M1), VM images (M2), hardening (M4).
+Not yet: VM images (M2), containers inside the VM (M3), hardening (M4).
 
 ## Requirements
 
@@ -67,15 +70,37 @@ use it with untrusted code.
 target/debug/swing --unsafe-direct --port 0
 ```
 
+## Nix store
+
+`swing` manages its own Nix tree at `$SWING_DATA_DIR/nix`, mounted at `/nix` in
+containers. The host does not need Nix installed.
+
+1. Click **Bootstrap store** (or `POST /api/bootstrap`). This downloads the
+   pinned official Nix binary tarball, verifies its SHA-256, extracts it into
+   the base store, and registers the store database inside a bwrap helper.
+2. Create a container with unrestricted network to fetch or build packages.
+   Each container gets a private session store: base paths are hardlinked and
+   the database is copied, so writes never touch base.
+3. Promote a path with `POST /api/containers/:id/promote` (or the UI). The
+   supervisor exports it from the session and imports it into base, rejecting
+   any attempt to replace an existing base path.
+4. Offline containers then see the promoted path.
+
+The session store is a hardlink farm rather than an overlayfs mount: bwrap
+drops capabilities before exec, so the sandbox cannot mount an overlay itself.
+Store paths are immutable, so this is safe; the tradeoff is O(paths) work per
+container start.
+
 ## Test
 
 ```sh
 cargo test          # unit tests: protocol framing, path safety, filesystem API
-./scripts/smoke.sh  # end-to-end control plane, exec, and file API (unsafe-direct)
+./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
+./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
 ```
 
-The smoke test needs no QEMU and no bwrap. Sandboxed integration tests will be
-added with M1 and gated on bwrap availability.
+`smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
+exercises the real sandbox path and downloads Nix on first run.
 
 ## Layout
 

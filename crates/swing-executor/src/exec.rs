@@ -30,14 +30,42 @@ pub async fn run(
     cmd.args(&req.argv[1..])
         .current_dir(cwd)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", root.root())
-        .env("TERM", "xterm-256color")
-        .env("LANG", "C.UTF-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Inherit the container's curated environment (set by bwrap), then apply
+    // per-request overrides.
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "NIX_CONFIG",
+        "NIX_SSL_CERT_FILE",
+        "SSL_CERT_FILE",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    if std::env::var_os("HOME").is_none() {
+        cmd.env("HOME", root.root());
+    }
+    cmd.env(
+        "TERM",
+        std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
+    );
+    cmd.env(
+        "LANG",
+        std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()),
+    );
     for (k, v) in &req.env {
         cmd.env(k, v);
     }

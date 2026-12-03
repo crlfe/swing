@@ -123,3 +123,32 @@ export async function runCommand(
     onData(decoder.decode(value, { stream: true }));
   }
 }
+
+export interface StoreStatus {
+  bootstrapped: boolean;
+  store_paths: number;
+  nix_version: string | null;
+}
+
+export async function storeStatus(): Promise<StoreStatus> {
+  const res = await fetch("/api/store");
+  return json<StoreStatus>(res);
+}
+
+export async function bootstrapStore(): Promise<StoreStatus> {
+  const res = await fetch("/api/bootstrap", { method: "POST" });
+  return json<StoreStatus>(res);
+}
+
+export async function promote(
+  id: string,
+  paths: string[],
+): Promise<string[]> {
+  const res = await fetch(`/api/containers/${id}/promote`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ paths }),
+  });
+  const body = await json<{ promoted: string[] }>(res);
+  return body.promoted;
+}

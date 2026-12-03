@@ -120,3 +120,7 @@ input { min-width: 0; }
 
 .events { max-height: 85vh; overflow: auto; }
 .event-json { margin: 0.25rem 0 0; font-size: 0.7rem; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
+
+.store-panel { margin-bottom: 1rem; }
+.store-panel h2 { margin-bottom: 0.25rem; }
+.danger-text { color: var(--danger); }

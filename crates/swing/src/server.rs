@@ -17,8 +17,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use swing_core::{
-    now_ms, ContainerInfo, ContainerSpec, DirEntry, Event, ExecRequest, FsOp, FsResult, Request,
-    Response as CoreResponse, Tier,
+    ContainerInfo, ContainerSpec, DirEntry, Event, ExecRequest, FsOp, FsResult, Request,
+    Response as CoreResponse, StoreStatus, Tier,
 };
 use tokio::sync::{broadcast, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
@@ -87,9 +87,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}/fs/mkdir", post(fs_mkdir))
         .route("/api/containers/{id}/fs/rename", post(fs_rename))
+        .route("/api/containers/{id}/promote", post(promote))
         .route("/api/bootstrap", post(bootstrap))
-        .route("/api/images", post(build_image))
-        .route("/api/promote", post(promote));
+        .route("/api/store", get(store_status))
+        .route("/api/images", post(build_image));
 
     let static_dir = web_dist_of(&data_dir);
     if static_dir.is_dir() {
@@ -448,24 +449,96 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn bootstrap() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "error": "bootstrap is implemented in M1" })),
+async fn bootstrap(State(state): State<AppState>) -> Result<Json<StoreStatus>, ApiError> {
+    emit(&state, Event::BootstrapStarted).await;
+    let resp = supervisor_client::request(&state.supervisor_socket, &Request::Bootstrap).await?;
+    match resp {
+        CoreResponse::StoreStatus(status) => {
+            emit(
+                &state,
+                Event::BootstrapFinished {
+                    store_entries: status.store_paths,
+                },
+            )
+            .await;
+            Ok(Json(status))
+        }
+        other => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unexpected response {other:?}"),
+        )),
+    }
+}
+
+async fn store_status(State(state): State<AppState>) -> Result<Json<StoreStatus>, ApiError> {
+    let resp = supervisor_client::request(&state.supervisor_socket, &Request::StoreStatus).await?;
+    match resp {
+        CoreResponse::StoreStatus(status) => Ok(Json(status)),
+        other => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unexpected response {other:?}"),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct PromoteRequest {
+    paths: Vec<String>,
+}
+
+async fn promote(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PromoteRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    emit(
+        &state,
+        Event::PromotionRequested {
+            paths: body.paths.clone(),
+        },
     )
+    .await;
+    let resp = supervisor_client::request(
+        &state.supervisor_socket,
+        &Request::Promote {
+            container: id,
+            paths: body.paths.clone(),
+        },
+    )
+    .await;
+    match resp {
+        Ok(CoreResponse::Promoted { paths }) => {
+            emit(
+                &state,
+                Event::PromotionAccepted {
+                    paths: paths.clone(),
+                },
+            )
+            .await;
+            Ok(Json(json!({ "promoted": paths })))
+        }
+        Ok(other) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unexpected response {other:?}"),
+        )),
+        Err(e) => {
+            emit(
+                &state,
+                Event::PromotionRejected {
+                    paths: body.paths,
+                    reason: format!("{e:#}"),
+                },
+            )
+            .await;
+            Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))
+        }
+    }
 }
 
 async fn build_image() -> impl IntoResponse {
     (
         StatusCode::NOT_IMPLEMENTED,
         Json(json!({ "error": "image building is implemented in M2" })),
-    )
-}
-
-async fn promote() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "error": "store promotion is implemented in M1" })),
     )
 }
 
@@ -478,8 +551,6 @@ fn _assert_send_sync() {
     fn assert<T: Send + Sync>() {}
     assert::<AppState>();
 }
-
-pub fn unused(_: &Path) {}
 
 pub async fn start_supervisor(
     supervisor_bin: &Path,
@@ -547,8 +618,4 @@ pub fn random_token() -> String {
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-pub fn now() -> u64 {
-    now_ms()
 }

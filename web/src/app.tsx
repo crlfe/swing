@@ -5,11 +5,15 @@ import {
   createContainer,
   destroyContainer,
   listContainers,
+  StoreStatus,
+  bootstrapStore,
   listDir,
   mkdir,
+  promote,
   readFile,
   removePath,
   runCommand,
+  storeStatus,
   tierLabel,
   writeFile,
 } from "./api";
@@ -97,6 +101,8 @@ export function App() {
 
       {error && <div class="error">{error}</div>}
 
+      <StorePanel />
+
       <div class="columns">
         <aside class="panel">
           <h2>Containers</h2>
@@ -155,6 +161,64 @@ export function App() {
   );
 }
 
+function StorePanel() {
+  const [status, setStatus] = useState<StoreStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function refresh() {
+    try {
+      setStatus(await storeStatus());
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    try {
+      setStatus(await bootstrapStore());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section class="panel store-panel">
+      <div class="row spread">
+        <div>
+          <h2>Nix store</h2>
+          {status ? (
+            <span class="muted small">
+              {status.bootstrapped
+                ? `${status.store_paths} paths · ready`
+                : "not bootstrapped"}
+            </span>
+          ) : (
+            <span class="muted small">loading…</span>
+          )}
+          {error && <div class="note danger-text">{error}</div>}
+        </div>
+        <button onClick={run} disabled={busy || status?.bootstrapped}>
+          {busy
+            ? "Bootstrapping…"
+            : status?.bootstrapped
+              ? "Store ready"
+              : "Bootstrap store"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function ContainerView({ info }: { info: ContainerInfo }) {
   return (
     <div class="stack">
@@ -166,8 +230,52 @@ function ContainerView({ info }: { info: ContainerInfo }) {
         </div>
       </div>
       <Terminal id={info.id} />
+      <Promote id={info.id} />
       <FileBrowser id={info.id} />
     </div>
+  );
+}
+
+function Promote({ id }: { id: string }) {
+  const [paths, setPaths] = useState("");
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function run() {
+    const list = paths
+      .split(/[\s,]+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (list.length === 0) return;
+    setBusy(true);
+    setNote(null);
+    try {
+      const promoted = await promote(id, list);
+      setNote(`promoted ${promoted.join(", ")}`);
+      setPaths("");
+    } catch (e) {
+      setNote(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section class="card">
+      <h3>Promote store paths</h3>
+      <div class="row">
+        <input
+          class="mono grow"
+          placeholder="/nix/store/…-package"
+          value={paths}
+          onInput={(e) => setPaths((e.target as HTMLInputElement).value)}
+        />
+        <button onClick={run} disabled={busy}>
+          {busy ? "Promoting…" : "Promote"}
+        </button>
+      </div>
+      {note && <div class="note">{note}</div>}
+    </section>
   );
 }
 
