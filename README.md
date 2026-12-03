@@ -9,7 +9,7 @@ companion: how to build, run, and test the current prototype.
 
 ## Status
 
-Prototype 1, milestone M1: control plane and Nix store.
+Prototype 1, milestone M2: VM places.
 
 - Rust backend (`swing`), HTTP control plane with token auth, SSE events.
 - `swing-supervisor` and `swing-executor` speaking a framed protocol.
@@ -17,10 +17,13 @@ Prototype 1, milestone M1: control plane and Nix store.
   capability-based filesystem API.
 - Swing-managed Nix store: bootstrap from the official Nix binary tarball,
   per-container session stores, and explicit promotion into the base store.
-- Preact web UI: create/destroy containers, run commands, browse and edit
-  files, bootstrap the store, and promote paths.
+- QEMU VM places booted from a Nix-built image, with no network interface and
+  the control channel carried over virtio-serial.
+- Preact web UI: places, containers, command runner, file browser, store
+  bootstrap, promotion, image build, and VM boot.
 
-Not yet: VM images (M2), containers inside the VM (M3), hardening (M4).
+Not yet: multiple containers per VM with per-container limits (M3), hardening
+(M4).
 
 ## Requirements
 
@@ -91,12 +94,40 @@ drops capabilities before exec, so the sandbox cannot mount an overlay itself.
 Store paths are immutable, so this is safe; the tradeoff is O(paths) work per
 container start.
 
+## VM places
+
+The guest image is a NixOS qcow2 containing `swing-supervisor` as a systemd
+service and `bubblewrap` for containers. It is built by a network-enabled
+container and promoted into the base store like any other derivation.
+
+1. Build statically linked guest binaries:
+
+   ```sh
+   ./scripts/build-guest-bin.sh
+   ```
+
+   They land in `target/debug/guest/`. Set `SWING_GUEST_BIN_DIR` to override
+   the location. Static linking avoids depending on the host's glibc.
+
+2. Click **Build image** (or `POST /api/images`). This runs
+   `nix build ... system.build.images.qemu` inside a container, then promotes
+   the resulting store path. Expect several minutes and a few GB on first run.
+
+3. Click **Boot VM** with the image path (or `POST /api/places` with
+   `{"tier":"vm_container","image":"/nix/store/...-nixos-image-....qcow2"}`).
+   The VM boots with an ephemeral qcow2 overlay, no NIC, a virtio-serial port
+   named `swing.control`, and a serial console log under the data directory.
+
+4. Create a container inside the VM and run commands or browse files. The guest
+   supervisor is reached over the same framed protocol as the host supervisor.
+
 ## Test
 
 ```sh
 cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
+SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m2-smoke.sh  # boot a VM and use it
 ```
 
 `smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`

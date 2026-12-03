@@ -39,18 +39,53 @@ async function json<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function listContainers(): Promise<ContainerInfo[]> {
-  const res = await fetch("/api/places/host/containers");
+export interface PlaceInfo {
+  id: string;
+  tier: Tier;
+  status: string;
+  image: string | null;
+}
+
+export async function listPlaces(): Promise<PlaceInfo[]> {
+  const res = await fetch("/api/places");
+  return json<PlaceInfo[]>(res);
+}
+
+export async function createVm(image: string): Promise<PlaceInfo> {
+  const res = await fetch("/api/places", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ tier: "vm_container", image }),
+  });
+  return json<PlaceInfo>(res);
+}
+
+export async function deletePlace(id: string): Promise<void> {
+  const res = await fetch(`/api/places/${id}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+}
+
+export async function listContainers(place: string): Promise<ContainerInfo[]> {
+  const res = await fetch(`/api/places/${place}/containers`);
   return json<ContainerInfo[]>(res);
 }
 
-export async function createContainer(name: string): Promise<ContainerInfo> {
-  const res = await fetch("/api/places/host/containers", {
+export async function createContainer(
+  place: string,
+  name: string,
+): Promise<ContainerInfo> {
+  const res = await fetch(`/api/places/${place}/containers`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ name }),
   });
   return json<ContainerInfo>(res);
+}
+
+export async function buildImage(): Promise<string> {
+  const res = await fetch("/api/images", { method: "POST" });
+  const body = await json<{ image: string }>(res);
+  return body.image;
 }
 
 export async function destroyContainer(id: string): Promise<void> {

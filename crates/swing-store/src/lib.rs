@@ -303,22 +303,44 @@ pub async fn run_capture(
     mut cmd: tokio::process::Command,
     stdin: Option<Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("spawning helper")?;
-    if let Some(data) = stdin {
-        let mut pipe = child.stdin.take().context("no stdin")?;
-        pipe.write_all(&data).await?;
-        drop(pipe);
+    let mut child_stdin = child.stdin.take();
+    let mut child_stdout = child.stdout.take().context("no stdout")?;
+    let mut child_stderr = child.stderr.take().context("no stderr")?;
+
+    // Drain stdout and stderr while stdin is being written. Nix writes
+    // progress to stderr for every path; writing the whole input first can
+    // fill both pipes and deadlock.
+    let writer = tokio::spawn(async move {
+        if let Some(mut pipe) = child_stdin.take() {
+            if let Some(data) = stdin {
+                let _ = pipe.write_all(&data).await;
+            }
+            let _ = pipe.shutdown().await;
+        }
+    });
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        child_stdout.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        child_stderr.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    });
+
+    let status = child.wait().await.context("waiting for helper")?;
+    let _ = writer.await;
+    let stdout = out_task.await.context("stdout task")??;
+    let stderr = err_task.await.context("stderr task")??;
+    if !status.success() {
+        bail!("helper failed: {}", String::from_utf8_lossy(&stderr).trim());
     }
-    let output = child.wait_with_output().await?;
-    if !output.status.success() {
-        bail!(
-            "helper failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(output.stdout)
+    Ok(stdout)
 }

@@ -127,7 +127,15 @@ enum Place {
 | SSH (future) | stdio of `ssh host swing-supervisor --stdio` |
 
 Transports are byte streams; the framing layer is identical for all three.
-No transport is allowed to change protocol semantics.
+No transport is allowed to change protocol semantics. One connection carries
+many logical streams, so the host multiplexes container, filesystem, and exec
+requests by stream ID.
+
+The guest supervisor runs with `--serial /dev/virtio-ports/swing.control`. A
+virtio-serial port returns a zero-length read when the host has not written
+anything; that is not EOF. The serial reader therefore keeps a partial-frame
+buffer and treats zero reads as "wait and retry", rather than closing and
+reopening the channel (which would drop buffered requests).
 
 ### 5.3 Wire protocol (SWP-1)
 
@@ -185,25 +193,28 @@ An executor is launched as:
 bwrap --unshare-all --die-with-parent --new-session \
       --clearenv --cap-drop ALL \
       --proc /proc --dev /dev --tmpfs /tmp \
-      --bind <rootfs> / \
-      --ro-bind /nix /nix \                # or overlay, see §6
-      --bind <workspace> /workspace \
-      --setenv PATH /bin \
-      -- <rootfs>/bin/swing-executor
+      --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib ...
+      --ro-bind /run/current-system/sw /run/current-system/sw   # NixOS guest
+      --bind <session-nix> /nix          # host tier
+      --dir /run/swing --bind <runtime> /run/swing \
+      --dir /workspace --bind <workspace> /workspace \
+      -- /run/swing/bin/swing-executor
 ```
 
 - `--unshare-all` includes the network namespace. The bootstrap tier opts out
   with `--share-net`; ordinary containers never do.
-- `rootfs` is a Nix-built closure (a `buildEnv`/`symlinkJoin` containing the
-  executor, a shell, and coreutils), bound at `/`. This avoids binding the host
-  filesystem read-only and keeps the container's view minimal.
-- The workspace is the only writable host-provided path.
-- The executor receives the channel as an inherited file descriptor (or a Unix
-  socket path bound into the sandbox) and serves `Fs`/`Exec` on it.
+- Host toolchain directories are bound read-only when they exist. This is the
+  P1 rootfs. Replacing it with a minimal Nix-built closure is a hardening step,
+  not a semantic change: the workspace remains the only writable path.
+- In a NixOS guest, `/run/current-system/sw` and the guest's `/nix/store` are
+  bound read-only so the container can use system tools without a NIC.
+- The runtime directory is bound at `/run/swing`; the executor is placed there
+  by the supervisor and serves `Fs`/`Exec` on a Unix socket in that directory.
+- Guest binaries are built with `-C target-feature=+crt-static` so they do not
+  depend on the host's glibc. `scripts/build-guest-bin.sh` produces them.
 
 The very first bootstrap container is an explicit exception: it binds the host
-`/usr`, `/bin`, `/lib`, and `/lib64` read-only because no Nix-built rootfs
-exists yet.
+toolchain because no Nix store or closure exists yet.
 
 ## 6. Nix store model
 

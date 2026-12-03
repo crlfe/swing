@@ -2,12 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ContainerInfo,
   DirEntry,
-  createContainer,
-  destroyContainer,
-  listContainers,
+  PlaceInfo,
   StoreStatus,
   bootstrapStore,
+  buildImage,
+  createContainer,
+  createVm,
+  deletePlace,
+  destroyContainer,
+  listContainers,
   listDir,
+  listPlaces,
   mkdir,
   promote,
   readFile,
@@ -39,10 +44,13 @@ function tierBadge(tier: ContainerInfo["tier"]) {
 }
 
 export function App() {
+  const [places, setPlaces] = useState<PlaceInfo[]>([]);
+  const [place, setPlace] = useState("host");
   const [containers, setContainers] = useState<ContainerInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [newName, setNewName] = useState("demo");
   const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
 
   const selectedInfo = useMemo(
     () => containers.find((c) => c.id === selected) ?? null,
@@ -51,11 +59,12 @@ export function App() {
 
   async function refresh() {
     try {
-      const list = await listContainers();
-      setContainers(list);
+      const [ps, cs] = await Promise.all([listPlaces(), listContainers(place)]);
+      setPlaces(ps);
+      setContainers(cs);
       setError(null);
-      if (selected && !list.some((c) => c.id === selected)) setSelected(null);
-      if (!selected && list.length > 0) setSelected(list[0].id);
+      if (selected && !cs.some((c) => c.id === selected)) setSelected(null);
+      if (!selected && cs.length > 0) setSelected(cs[0].id);
     } catch (e) {
       setError(String(e));
     }
@@ -66,14 +75,14 @@ export function App() {
     const timer = setInterval(refresh, 4000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected]);
+  }, [place, tick]);
 
   async function onCreate(e: Event) {
     e.preventDefault();
     try {
-      const info = await createContainer(newName);
+      const info = await createContainer(place, newName);
       setSelected(info.id);
-      await refresh();
+      setTick((n) => n + 1);
     } catch (e) {
       setError(String(e));
     }
@@ -89,6 +98,17 @@ export function App() {
     }
   }
 
+  async function onDestroyPlace(id: string) {
+    if (!confirm(`Destroy place ${id}?`)) return;
+    try {
+      await deletePlace(id);
+      if (place === id) setPlace("host");
+      setTick((n) => n + 1);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   return (
     <div class="layout">
       <header class="topbar">
@@ -96,16 +116,43 @@ export function App() {
           <h1>Swing</h1>
           <p class="muted">Hermetic development environments</p>
         </div>
-        <div class="muted">prototype 1 · M0</div>
+        <div class="muted">prototype 1 · M2</div>
       </header>
 
       {error && <div class="error">{error}</div>}
 
       <StorePanel />
+      <VmPanel
+        onCreated={(p) => {
+          setPlace(p.id);
+          setTick((n) => n + 1);
+        }}
+      />
 
       <div class="columns">
         <aside class="panel">
-          <h2>Containers</h2>
+          <h2>Places</h2>
+          <ul class="list">
+            {places.map((p) => (
+              <li
+                key={p.id}
+                class={p.id === place ? "selected" : ""}
+                onClick={() => setPlace(p.id)}
+              >
+                <div class="row spread">
+                  <strong>{p.id === "host" ? "host" : p.id.slice(0, 8)}</strong>
+                  {tierBadge(p.tier)}
+                </div>
+                {p.id !== "host" && (
+                  <button class="link" onClick={() => onDestroyPlace(p.id)}>
+                    destroy
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+
+          <h2 style="margin-top:1rem">Containers</h2>
           <form class="row" onSubmit={onCreate}>
             <input
               value={newName}
@@ -131,7 +178,7 @@ export function App() {
               </li>
             ))}
             {containers.length === 0 && (
-              <li class="muted">No containers yet. Create one to begin.</li>
+              <li class="muted">No containers in this place.</li>
             )}
           </ul>
           {selectedInfo && (
@@ -214,6 +261,70 @@ function StorePanel() {
               ? "Store ready"
               : "Bootstrap store"}
         </button>
+      </div>
+    </section>
+  );
+}
+
+function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
+  const [image, setImage] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  async function build() {
+    setBusy("build");
+    setNote("Building the NixOS image; this can take several minutes…");
+    try {
+      const result = await buildImage();
+      setImage(result);
+      setNote(`built ${result}`);
+    } catch (e) {
+      setNote(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function boot() {
+    if (!image) return;
+    setBusy("boot");
+    setNote("Booting VM…");
+    try {
+      const p = await createVm(image);
+      setNote(`started ${p.id}`);
+      onCreated(p);
+    } catch (e) {
+      setNote(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section class="panel store-panel">
+      <div class="row spread">
+        <div>
+          <h2>VM place</h2>
+          <span class="muted small">
+            qcow2 from the store, no network interface
+          </span>
+          {note && <div class="note">{note}</div>}
+        </div>
+        <div class="row">
+          <input
+            class="mono"
+            style="min-width:22rem"
+            placeholder="/nix/store/…-nixos-image-….qcow2"
+            value={image}
+            onInput={(e) => setImage((e.target as HTMLInputElement).value)}
+          />
+          <button onClick={build} disabled={busy !== null}>
+            {busy === "build" ? "Building…" : "Build image"}
+          </button>
+          <button onClick={boot} disabled={busy !== null || !image}>
+            {busy === "boot" ? "Booting…" : "Boot VM"}
+          </button>
+        </div>
       </div>
     </section>
   );
@@ -415,10 +526,7 @@ function FileBrowser({ id }: { id: string }) {
         </div>
       </div>
       <div class="row mono small">
-        <button
-          disabled={!path}
-          onClick={() => load(parentPath(path))}
-        >
+        <button disabled={!path} onClick={() => load(parentPath(path))}>
           ..
         </button>
         <span>/{path}</span>

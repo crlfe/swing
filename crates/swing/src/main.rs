@@ -1,3 +1,4 @@
+mod places;
 mod server;
 mod supervisor_client;
 
@@ -9,7 +10,9 @@ use clap::Parser;
 use swing_core::{paths, Event};
 use tracing::info;
 
+use places::Place;
 use server::AppState;
+use supervisor_client::Client;
 
 #[derive(Parser, Debug)]
 #[command(name = "swing", version, about = "Hermetic development environments")]
@@ -108,14 +111,31 @@ async fn main() -> Result<()> {
 
     let token = server::random_token();
     let (events, _rx) = server::new_event_channel();
+    let client = Client::connect(&socket)
+        .await
+        .context("connecting to the host supervisor")?;
+    let host = Place {
+        id: "host".into(),
+        tier: swing_core::Tier::Container,
+        image: None,
+        client,
+        vm: None,
+    };
+    let guest_bin_dir = places::guest_bin_dir();
+    if guest_bin_dir.is_none() {
+        tracing::warn!("guest binaries not found; VM image builds will fail");
+    }
     let state = AppState {
         token: token.clone(),
-        supervisor_socket: socket.clone(),
         events,
         log: Default::default(),
         data_dir: data_dir.clone(),
         version: server::version(),
+        places: Default::default(),
+        containers: Default::default(),
+        guest_bin_dir,
     };
+    state.places.lock().await.push(host);
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
         .await

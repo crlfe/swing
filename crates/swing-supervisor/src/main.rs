@@ -7,18 +7,23 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use swing_core::{
     now_ms, read_frame, write_frame, ContainerInfo, ContainerSpec, ContainerStatus, ErrorBody,
-    Frame, Hello, Kind, Network, Request, Response, Role, StoreStatus, Tier, VERSION,
+    Frame, Hello, Kind, Limits, Network, Request, Response, Role, StoreStatus, VERSION,
 };
 use swing_store::Layout;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 struct Args {
-    #[arg(long)]
-    socket: PathBuf,
+    #[arg(long, conflicts_with = "serial")]
+    socket: Option<PathBuf>,
+    /// Serve the protocol on a character device (virtio-serial) instead of a
+    /// Unix socket. Used by the guest supervisor.
+    #[arg(long, conflicts_with = "socket")]
+    serial: Option<PathBuf>,
     #[arg(long)]
     executor: PathBuf,
     #[arg(long)]
@@ -56,16 +61,26 @@ async fn main() -> Result<()> {
         bail!("bubblewrap (bwrap) was not found on PATH");
     }
 
-    if let Some(parent) = args.socket.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let _ = std::fs::remove_file(&args.socket);
-    let listener = UnixListener::bind(&args.socket)
-        .with_context(|| format!("binding {}", args.socket.display()))?;
-    info!(socket = %args.socket.display(), "supervisor listening");
-
     let state: State = Arc::new(Mutex::new(HashMap::new()));
     let store_lock: StoreLock = Arc::new(Mutex::new(()));
+
+    if let Some(serial) = &args.serial {
+        info!(path = %serial.display(), "supervisor serving virtio-serial");
+        run_serial(serial.clone(), state, store_lock, args).await;
+        return Ok(());
+    }
+
+    let socket = args
+        .socket
+        .clone()
+        .context("--socket or --serial is required")?;
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let _ = std::fs::remove_file(&socket);
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
+    info!(socket = %socket.display(), "supervisor listening");
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -77,17 +92,46 @@ async fn main() -> Result<()> {
         };
         let state = state.clone();
         let store_lock = store_lock.clone();
-        let args = Args {
-            socket: args.socket.clone(),
-            executor: args.executor.clone(),
-            data_dir: args.data_dir.clone(),
-            unsafe_direct: args.unsafe_direct,
-        };
+        let args = args.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(stream, state, store_lock, args).await {
+            if let Err(e) = serve_connection(stream, state, store_lock, args).await {
                 warn!("connection ended: {e:#}");
             }
         });
+    }
+}
+
+async fn run_serial(path: PathBuf, state: State, store_lock: StoreLock, args: Args) {
+    loop {
+        // Use separate handles for reading and writing. A single tokio::fs::File
+        // serializes both directions with an internal mutex, so a blocking read
+        // would starve responses written from another task.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.try_clone().map(|clone| (file, clone)));
+        match opened {
+            Ok((read, write)) => {
+                info!(path = %path.display(), "serial channel open");
+                let reader = tokio::fs::File::from_std(read);
+                let writer = tokio::fs::File::from_std(write);
+                if let Err(e) = serve_serial(
+                    reader,
+                    writer,
+                    state.clone(),
+                    store_lock.clone(),
+                    args.clone(),
+                )
+                .await
+                {
+                    warn!("serial channel closed: {e:#}");
+                }
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
     }
 }
 
@@ -103,44 +147,235 @@ fn base_store(args: &Args) -> Layout {
     Layout::new(args.data_dir.join("nix"))
 }
 
-async fn handle(
-    mut stream: UnixStream,
+/// Buffered frame reader for character devices. virtio-serial returns 0 when
+/// the host has not written anything yet; that is not EOF, so we keep the
+/// partial buffer and wait.
+struct Framer {
+    buf: Vec<u8>,
+}
+
+impl Framer {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn try_parse(&mut self) -> Result<Option<Frame>> {
+        if self.buf.len() < 10 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
+        if len < 6 {
+            bail!("invalid frame length {len}");
+        }
+        if len > swing_core::MAX_FRAME {
+            bail!("frame too large: {len}");
+        }
+        let total = 4 + len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let stream = u32::from_be_bytes(self.buf[4..8].try_into().unwrap());
+        let kind = Kind::from_u16(u16::from_be_bytes(self.buf[8..10].try_into().unwrap()))?;
+        let payload = self.buf[10..total].to_vec();
+        self.buf.drain(..total);
+        Ok(Some(Frame::new(stream, kind, payload)))
+    }
+
+    async fn next<R>(&mut self, reader: &mut R) -> Result<Frame>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = self.try_parse()? {
+                return Ok(frame);
+            }
+            let mut tmp = [0u8; 8192];
+            match reader.read(&mut tmp).await {
+                Ok(0) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) => return Err(e).context("reading serial channel"),
+            }
+        }
+    }
+}
+
+async fn serve_serial(
+    mut reader: tokio::fs::File,
+    mut writer: tokio::fs::File,
     state: State,
     store_lock: StoreLock,
     args: Args,
 ) -> Result<()> {
-    handshake(&mut stream).await?;
+    let mut framer = Framer::new();
 
-    let frame = match read_frame(&mut stream).await? {
-        Some(f) => f,
-        None => return Ok(()),
-    };
-    if frame.kind != Kind::Req {
-        bail!("expected request, got {:?}", frame.kind);
+    let frame = framer.next(&mut reader).await?;
+    if frame.kind != Kind::Hello {
+        bail!("expected hello");
     }
-    let request: Request = frame.decode()?;
-    let stream_id = frame.stream;
-    let forward = request.clone();
+    let hello: Hello = frame.decode()?;
+    if hello.version != VERSION {
+        let err = Frame::encode(
+            frame.stream,
+            Kind::Err,
+            &ErrorBody::new(
+                "version_mismatch",
+                format!("{} != {VERSION}", hello.version),
+            ),
+        )?;
+        write_frame(&mut writer, &err).await?;
+        bail!("version mismatch");
+    }
+    let ack = Frame::encode(
+        frame.stream,
+        Kind::HelloAck,
+        &Hello {
+            version: VERSION,
+            role: Role::Supervisor,
+        },
+    )?;
+    write_frame(&mut writer, &ack).await?;
 
+    let (tx, mut rx) = mpsc::channel::<Frame>(512);
+    let _writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let frame = framer.next(&mut reader).await?;
+        if frame.kind != Kind::Req {
+            continue;
+        }
+        let request: Request = frame.decode()?;
+        let stream_id = frame.stream;
+        let tx = tx.clone();
+        let state = state.clone();
+        let store_lock = store_lock.clone();
+        let args = args.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_request(request, stream_id, &tx, state, store_lock, args).await {
+                if let Ok(frame) = Frame::encode(
+                    stream_id,
+                    Kind::Err,
+                    &ErrorBody::new("internal", format!("{e:#}")),
+                ) {
+                    let _ = tx.send(frame).await;
+                }
+            }
+        });
+    }
+}
+
+async fn serve_connection<S>(
+    stream: S,
+    state: State,
+    store_lock: StoreLock,
+    args: Args,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    handshake(&mut reader, &mut writer).await?;
+
+    let (tx, mut rx) = mpsc::channel::<Frame>(512);
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                warn!("read failed: {e:#}");
+                break;
+            }
+        };
+        if frame.kind != Kind::Req {
+            continue;
+        }
+        let request: Request = match frame.decode() {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("bad request: {e:#}");
+                continue;
+            }
+        };
+        let stream_id = frame.stream;
+        let tx = tx.clone();
+        let state = state.clone();
+        let store_lock = store_lock.clone();
+        let args = args.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_request(request, stream_id, &tx, state, store_lock, args).await {
+                let frame = Frame::encode(
+                    stream_id,
+                    Kind::Err,
+                    &ErrorBody::new("internal", format!("{e:#}")),
+                );
+                if let Ok(frame) = frame {
+                    let _ = tx.send(frame).await;
+                }
+            }
+        });
+    }
+
+    // Wait briefly for in-flight handlers, then close the writer.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn handle_request(
+    request: Request,
+    stream_id: u32,
+    tx: &mpsc::Sender<Frame>,
+    state: State,
+    store_lock: StoreLock,
+    args: Args,
+) -> Result<()> {
+    let forward = request.clone();
     match request {
         Request::ListContainers => {
             let guard = state.lock().await;
             let mut infos: Vec<ContainerInfo> = guard.values().map(|c| c.info.clone()).collect();
             infos.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms));
-            let resp = Frame::encode(stream_id, Kind::Resp, &Response::Containers(infos))?;
-            write_frame(&mut stream, &resp).await?;
+            send(
+                tx,
+                Frame::encode(stream_id, Kind::Resp, &Response::Containers(infos))?,
+            )
+            .await?;
         }
         Request::CreateContainer(spec) => {
-            let result = create_container(spec, &state, &store_lock, &args).await;
-            let resp = match result {
-                Ok(info) => Frame::encode(stream_id, Kind::Resp, &Response::Container(info))?,
-                Err(e) => Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("create_failed", format!("{e:#}")),
-                )?,
-            };
-            write_frame(&mut stream, &resp).await?;
+            match create_container(spec, &state, &store_lock, &args).await {
+                Ok(info) => {
+                    send(
+                        tx,
+                        Frame::encode(stream_id, Kind::Resp, &Response::Container(info))?,
+                    )
+                    .await?
+                }
+                Err(e) => {
+                    send(
+                        tx,
+                        Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("create_failed", format!("{e:#}")),
+                        )?,
+                    )
+                    .await?
+                }
+            }
         }
         Request::DestroyContainer { container } => {
             let mut guard = state.lock().await;
@@ -148,57 +383,76 @@ async fn handle(
                 let _ = c.child.kill().await;
                 let _ = c.child.wait().await;
                 let _ = std::fs::remove_dir_all(&c.runtime_dir);
-                let resp = Frame::encode(stream_id, Kind::Resp, &Response::Ok)?;
-                write_frame(&mut stream, &resp).await?;
+                remove_cgroup(&container);
+                drop(guard);
+                send(tx, Frame::encode(stream_id, Kind::Resp, &Response::Ok)?).await?;
             } else {
-                let resp = Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("not_found", "no such container"),
-                )?;
-                write_frame(&mut stream, &resp).await?;
+                drop(guard);
+                send(
+                    tx,
+                    Frame::encode(
+                        stream_id,
+                        Kind::Err,
+                        &ErrorBody::new("not_found", "no such container"),
+                    )?,
+                )
+                .await?;
             }
         }
         Request::Fs { container, .. } | Request::Exec { container, .. } => {
             let socket = {
                 let guard = state.lock().await;
-                match guard.get(&container) {
-                    Some(c) => c.control_socket.clone(),
-                    None => {
-                        drop(guard);
-                        let resp = Frame::encode(
+                guard.get(&container).map(|c| c.control_socket.clone())
+            };
+            match socket {
+                Some(socket) => proxy(tx, stream_id, &socket, forward).await?,
+                None => {
+                    send(
+                        tx,
+                        Frame::encode(
                             stream_id,
                             Kind::Err,
                             &ErrorBody::new("not_found", "no such container"),
-                        )?;
-                        write_frame(&mut stream, &resp).await?;
-                        return Ok(());
-                    }
+                        )?,
+                    )
+                    .await?
                 }
-            };
-            proxy(&mut stream, stream_id, &socket, forward).await?;
+            }
         }
         Request::Bootstrap => {
             let base = base_store(&args);
-            let result = bootstrap(&base, &args.data_dir.join("cache"), &store_lock).await;
-            let resp = match result {
-                Ok(status) => Frame::encode(stream_id, Kind::Resp, &Response::StoreStatus(status))?,
-                Err(e) => Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("bootstrap_failed", format!("{e:#}")),
-                )?,
-            };
-            write_frame(&mut stream, &resp).await?;
+            match bootstrap(&base, &args.data_dir.join("cache"), &store_lock).await {
+                Ok(status) => {
+                    send(
+                        tx,
+                        Frame::encode(stream_id, Kind::Resp, &Response::StoreStatus(status))?,
+                    )
+                    .await?
+                }
+                Err(e) => {
+                    send(
+                        tx,
+                        Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("bootstrap_failed", format!("{e:#}")),
+                        )?,
+                    )
+                    .await?
+                }
+            }
         }
         Request::StoreStatus => {
             let base = base_store(&args);
-            let resp = Frame::encode(
-                stream_id,
-                Kind::Resp,
-                &Response::StoreStatus(store_status(&base)),
-            )?;
-            write_frame(&mut stream, &resp).await?;
+            send(
+                tx,
+                Frame::encode(
+                    stream_id,
+                    Kind::Resp,
+                    &Response::StoreStatus(store_status(&base)),
+                )?,
+            )
+            .await?;
         }
         Request::Promote { container, paths } => {
             let session = {
@@ -209,26 +463,45 @@ async fn handle(
                 Some(session) => promote(&base_store(&args), &session, &paths, &store_lock).await,
                 None => Err(anyhow::anyhow!("no such container")),
             };
-            let resp = match result {
-                Ok(paths) => Frame::encode(stream_id, Kind::Resp, &Response::Promoted { paths })?,
-                Err(e) => Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("promote_failed", format!("{e:#}")),
-                )?,
-            };
-            write_frame(&mut stream, &resp).await?;
+            match result {
+                Ok(paths) => {
+                    send(
+                        tx,
+                        Frame::encode(stream_id, Kind::Resp, &Response::Promoted { paths })?,
+                    )
+                    .await?
+                }
+                Err(e) => {
+                    send(
+                        tx,
+                        Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("promote_failed", format!("{e:#}")),
+                        )?,
+                    )
+                    .await?
+                }
+            }
         }
     }
     Ok(())
 }
 
+async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<()> {
+    tx.send(frame)
+        .await
+        .map_err(|_| anyhow::anyhow!("connection closed"))?;
+    Ok(())
+}
+
 async fn proxy(
-    host: &mut UnixStream,
+    tx: &mpsc::Sender<Frame>,
     host_stream: u32,
     socket: &Path,
     request: Request,
 ) -> Result<()> {
+    use tokio::net::UnixStream;
     let mut exec = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connecting to executor at {}", socket.display()))?;
@@ -242,12 +515,15 @@ async fn proxy(
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
-                let resp = Frame::encode(
-                    host_stream,
-                    Kind::Err,
-                    &ErrorBody::new("executor", format!("{e:#}")),
-                )?;
-                write_frame(host, &resp).await?;
+                send(
+                    tx,
+                    Frame::encode(
+                        host_stream,
+                        Kind::Err,
+                        &ErrorBody::new("executor", format!("{e:#}")),
+                    )?,
+                )
+                .await?;
                 break;
             }
         };
@@ -263,7 +539,7 @@ async fn proxy(
 
         let mut out = frame;
         out.stream = host_stream;
-        if write_frame(host, &out).await.is_err() {
+        if tx.send(out).await.is_err() {
             break;
         }
         if terminal {
@@ -274,11 +550,10 @@ async fn proxy(
 }
 
 struct SandboxStore {
-    /// Host path to bind at /nix.
     session_root: PathBuf,
-    /// /nix/store/<nix>/bin, for PATH.
+    /// When set, the guest's own read-only store is bound instead of the session.
+    host_store: Option<PathBuf>,
     nix_bin: Option<String>,
-    /// /nix/store/<cacert>/...
     cacert: Option<String>,
 }
 
@@ -288,10 +563,6 @@ async fn create_container(
     store_lock: &StoreLock,
     args: &Args,
 ) -> Result<ContainerInfo> {
-    if spec.tier == Tier::VmContainer {
-        bail!("VM tiers are not implemented by the host supervisor");
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
     let workspace = match &spec.workspace {
         Some(p) => PathBuf::from(p),
@@ -311,7 +582,6 @@ async fn create_container(
     std::fs::create_dir_all(&runtime_dir)
         .with_context(|| format!("creating runtime dir {}", runtime_dir.display()))?;
     let control_socket = runtime_dir.join("control.sock");
-    // Make the executor available inside the sandbox at /run/swing/bin.
     let bin_dir = runtime_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let runtime_executor = bin_dir.join("swing-executor");
@@ -329,20 +599,37 @@ async fn create_container(
     }
 
     let base = base_store(args);
+    // In a NixOS guest the system store is already populated; use it directly.
+    let layout = if base.is_bootstrapped() {
+        base.clone()
+    } else if Path::new("/nix/store").is_dir() {
+        Layout::new("/nix")
+    } else {
+        base.clone()
+    };
+    let guest_store = layout.root() == Path::new("/nix");
+
     let session = Layout::new(runtime_dir.join("nix"));
-    session.ensure()?;
-    if base.is_bootstrapped() {
-        let _guard = store_lock.lock().await;
-        swing_store::materialize_session(&base, &session).await?;
+    if !guest_store {
+        session.ensure()?;
+        if base.is_bootstrapped() {
+            let _guard = store_lock.lock().await;
+            swing_store::materialize_session(&base, &session).await?;
+        }
     }
 
-    let nix_bin = base
+    let nix_bin = layout
         .nix()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .and_then(|dir| base.container_path(&dir).ok());
-    let cacert = base.cacert().and_then(|p| base.container_path(&p).ok());
+        .and_then(|dir| layout.container_path(&dir).ok());
+    let cacert = layout.cacert().and_then(|p| layout.container_path(&p).ok());
     let store = SandboxStore {
         session_root: session.root().to_path_buf(),
+        host_store: if guest_store {
+            Some(PathBuf::from("/nix/store"))
+        } else {
+            None
+        },
         nix_bin,
         cacert,
     };
@@ -364,6 +651,8 @@ async fn create_container(
         )?
     };
 
+    apply_cgroup(&id, child.id(), &spec.limits);
+
     let mut container = Container {
         info: ContainerInfo {
             id: id.clone(),
@@ -381,10 +670,12 @@ async fn create_container(
         session_store: session,
     };
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if container.control_socket.exists()
-            && UnixStream::connect(&container.control_socket).await.is_ok()
+            && tokio::net::UnixStream::connect(&container.control_socket)
+                .await
+                .is_ok()
         {
             break;
         }
@@ -404,6 +695,49 @@ async fn create_container(
     Ok(info)
 }
 
+fn cgroup_dir(id: &str) -> PathBuf {
+    PathBuf::from("/sys/fs/cgroup/swing").join(id)
+}
+
+/// Best-effort cgroup v2 limits. The host tier usually cannot create cgroups;
+/// the guest tier runs as root and can.
+fn apply_cgroup(id: &str, pid: Option<u32>, limits: &Limits) {
+    let root = Path::new("/sys/fs/cgroup/swing");
+    if std::fs::create_dir_all(root).is_err() {
+        return;
+    }
+    let _ = std::fs::write(root.join("cgroup.subtree_control"), "+memory +pids +cpu");
+    let dir = cgroup_dir(id);
+    if std::fs::create_dir(&dir).is_err() {
+        return;
+    }
+    let write = |name: &str, value: String| {
+        if std::fs::write(dir.join(name), value).is_err() {
+            warn!(file = name, "could not write cgroup limit");
+        }
+    };
+    if let Some(memory) = limits.memory_max_bytes {
+        write("memory.max", memory.to_string());
+    }
+    if let Some(pids) = limits.pids_max {
+        write("pids.max", pids.to_string());
+    }
+    if let Some(cpu) = &limits.cpu_max {
+        write("cpu.max", cpu.clone());
+    }
+    if let Some(pid) = pid {
+        write("cgroup.procs", pid.to_string());
+    }
+}
+
+fn remove_cgroup(id: &str) {
+    let dir = cgroup_dir(id);
+    if dir.exists() {
+        let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
 fn spawn_direct(
     executor: &Path,
     socket: &Path,
@@ -415,7 +749,6 @@ fn spawn_direct(
         .env("SWING_WORKSPACE", workspace)
         .kill_on_drop(true);
     if let Some(bin) = &store.nix_bin {
-        // In direct mode /nix is the host's, so this is best-effort only.
         cmd.env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", bin));
     }
     let child = cmd
@@ -451,22 +784,35 @@ fn spawn_bwrap(
         .arg("--tmpfs")
         .arg("/tmp");
 
+    if Path::new("/dev/kvm").exists() {
+        cmd.arg("--dev-bind").arg("/dev/kvm").arg("/dev/kvm");
+    }
+
     if let Some(root) = rootfs {
         cmd.arg("--bind").arg(root).arg("/");
     } else {
-        // A minimal root built from the host toolchain. The workspace and Nix
-        // store are the only writable paths.
         for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
             if Path::new(dir).exists() {
                 cmd.arg("--ro-bind").arg(dir).arg(dir);
             }
         }
+        if Path::new("/run/current-system/sw").exists() {
+            cmd.arg("--ro-bind")
+                .arg("/run/current-system/sw")
+                .arg("/run/current-system/sw");
+        }
     }
 
-    cmd.arg("--bind")
-        .arg(&store.session_root)
-        .arg("/nix")
-        .arg("--dir")
+    match &store.host_store {
+        Some(host) => {
+            cmd.arg("--ro-bind").arg(host).arg("/nix/store");
+        }
+        None => {
+            cmd.arg("--bind").arg(&store.session_root).arg("/nix");
+        }
+    }
+
+    cmd.arg("--dir")
         .arg("/run/swing")
         .arg("--bind")
         .arg(runtime_dir)
@@ -477,13 +823,20 @@ fn spawn_bwrap(
         .arg(workspace)
         .arg("/workspace");
 
-    let path = match &store.nix_bin {
-        Some(bin) => format!("{bin}:/usr/local/bin:/usr/bin:/bin"),
-        None => "/usr/local/bin:/usr/bin:/bin".to_string(),
-    };
+    let mut path_parts: Vec<String> = Vec::new();
+    if let Some(bin) = &store.nix_bin {
+        path_parts.push(bin.clone());
+    }
+    if Path::new("/run/current-system/sw/bin").exists() {
+        path_parts.push("/run/current-system/sw/bin".into());
+    }
+    path_parts.push("/usr/local/bin".into());
+    path_parts.push("/usr/bin".into());
+    path_parts.push("/bin".into());
+
     cmd.arg("--setenv")
         .arg("PATH")
-        .arg(path)
+        .arg(path_parts.join(":"))
         .arg("--setenv")
         .arg("HOME")
         .arg("/workspace")
@@ -501,7 +854,7 @@ fn spawn_bwrap(
         .arg("/tmp")
         .arg("--setenv")
         .arg("NIX_CONFIG")
-        .arg("sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\n")
+        .arg("sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n")
         .arg("--setenv")
         .arg("SWING_CONTROL_SOCK")
         .arg("/run/swing/control.sock")
@@ -591,10 +944,29 @@ async fn promote(
         .context("session store has no nix-store; is the base bootstrapped?")?;
     let session_nix_store_c = session.container_path(&session_nix_store)?;
 
-    info!(paths = ?paths, "exporting paths from the session store");
+    // `nix-store --export` only exports the named paths, not their
+    // references, so compute the closure explicitly or the import will fail
+    // on missing references.
+    let mut cmd = helper(session);
+    cmd.arg("--").arg(&session_nix_store_c).arg("-qR");
+    for path in paths {
+        cmd.arg(path);
+    }
+    let closure = swing_store::run_capture(cmd, None).await?;
+    let closure_text = String::from_utf8(closure).context("closure query was not UTF-8")?;
+    let closure_paths: Vec<&str> = closure_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/nix/store/"))
+        .collect();
+    if closure_paths.is_empty() {
+        bail!("closure query returned no paths");
+    }
+
+    info!(paths = ?paths, closure = closure_paths.len(), "exporting paths from the session store");
     let mut cmd = helper(session);
     cmd.arg("--").arg(&session_nix_store_c).arg("--export");
-    for path in paths {
+    for path in &closure_paths {
         cmd.arg(path);
     }
     let dump = swing_store::run_capture(cmd, None).await?;
@@ -612,13 +984,15 @@ async fn promote(
             bail!("promotion did not produce {path}");
         }
     }
-
-    // Keep the session's database consistent with the new base entries.
     Ok(paths.to_vec())
 }
 
-async fn handshake(stream: &mut UnixStream) -> Result<()> {
-    let frame = read_frame(stream)
+async fn handshake<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let frame = read_frame(reader)
         .await?
         .context("connection closed during handshake")?;
     if frame.kind != Kind::Hello {
@@ -634,7 +1008,7 @@ async fn handshake(stream: &mut UnixStream) -> Result<()> {
                 format!("{} != {VERSION}", hello.version),
             ),
         )?;
-        write_frame(stream, &err).await?;
+        write_frame(writer, &err).await?;
         bail!("version mismatch");
     }
     let ack = Frame::encode(
@@ -645,11 +1019,11 @@ async fn handshake(stream: &mut UnixStream) -> Result<()> {
             role: Role::Supervisor,
         },
     )?;
-    write_frame(stream, &ack).await?;
+    write_frame(writer, &ack).await?;
     Ok(())
 }
 
-async fn client_handshake(stream: &mut UnixStream) -> Result<()> {
+async fn client_handshake(stream: &mut tokio::net::UnixStream) -> Result<()> {
     let hello = Frame::encode(
         0,
         Kind::Hello,
@@ -669,5 +1043,32 @@ async fn client_handshake(stream: &mut UnixStream) -> Result<()> {
             bail!("executor rejected handshake: {} ({})", e.message, e.code)
         }
         other => bail!("unexpected handshake frame {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn framer_reassembles_partial_frames() {
+        let frame = Frame::encode(7, Kind::Req, &Request::ListContainers).unwrap();
+        let mut bytes = Vec::new();
+        swing_core::write_frame(&mut bytes, &frame).await.unwrap();
+
+        let mut framer = Framer::new();
+        let mut out = None;
+        for byte in bytes {
+            framer.buf.push(byte);
+            if let Some(parsed) = framer.try_parse().unwrap() {
+                out = Some(parsed);
+                break;
+            }
+        }
+        let parsed = out.expect("frame was not reassembled");
+        assert_eq!(parsed.stream, 7);
+        assert_eq!(parsed.kind, Kind::Req);
+        let request: Request = parsed.decode().unwrap();
+        assert!(matches!(request, Request::ListContainers));
     }
 }
