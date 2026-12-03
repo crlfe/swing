@@ -67,6 +67,10 @@ pub struct ContainerSpec {
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub limits: Limits,
+    /// Internal containers are implementation details (for example the image
+    /// build) and are omitted from user-facing listings.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 fn default_tier() -> Tier {
@@ -87,6 +91,8 @@ pub struct ContainerInfo {
     pub workspace: String,
     pub pid: Option<u32>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub internal: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +186,10 @@ pub enum Request {
     Promote {
         container: String,
         paths: Vec<String>,
+        /// Treat paths already present in the base store as success (used for
+        /// idempotent image builds).
+        #[serde(default)]
+        allow_existing: bool,
     },
     Bootstrap,
     StoreStatus,

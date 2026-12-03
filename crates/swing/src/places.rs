@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use futures::{pin_mut, StreamExt};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use swing_core::{ContainerSpec, ExecRequest, Network, Request, Response as CoreResponse, Tier};
 use tokio::process::{Child, Command};
 
@@ -266,6 +267,15 @@ fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
 }
 
 pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> Result<String> {
+    let images = data_dir.join("images");
+    std::fs::create_dir_all(&images)?;
+    let fingerprint = image_fingerprint(guest_bin)?;
+    let cache = images.join(format!("{fingerprint}.path"));
+    if let Some(path) = read_cached_image(data_dir, &cache) {
+        tracing::info!(image = %path, "reusing cached image");
+        return Ok(path);
+    }
+
     let id = uuid::Uuid::new_v4().to_string();
     let workspace = data_dir.join("builds").join(&id);
     let bin = workspace.join("bin");
@@ -289,6 +299,7 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
         rootfs: None,
         env: Vec::new(),
         limits: Default::default(),
+        internal: true,
     };
 
     let created = client
@@ -306,7 +317,41 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
             container: container.clone(),
         })
         .await;
-    result
+    let _ = std::fs::remove_dir_all(&workspace);
+    let path = result?;
+    if let Err(e) = std::fs::write(&cache, format!("{path}\n")) {
+        tracing::warn!("could not write image cache {}: {e}", cache.display());
+    }
+    Ok(path)
+}
+
+pub fn cached_image(data_dir: &Path, guest_bin: &Path) -> Option<String> {
+    let fingerprint = image_fingerprint(guest_bin).ok()?;
+    let cache = data_dir.join("images").join(format!("{fingerprint}.path"));
+    read_cached_image(data_dir, &cache)
+}
+
+fn image_fingerprint(guest_bin: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"swing-image-cache-v1\0");
+    hasher.update(swing_core::VERSION.to_be_bytes());
+    hasher.update(IMAGE_NIX.as_bytes());
+    for name in ["swing-supervisor", "swing-executor"] {
+        let bytes = std::fs::read(guest_bin.join(name))
+            .with_context(|| format!("reading guest binary {name}"))?;
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn read_cached_image(data_dir: &Path, cache: &Path) -> Option<String> {
+    let path = std::fs::read_to_string(cache).ok()?.trim().to_string();
+    if !path.starts_with("/nix/store/") {
+        return None;
+    }
+    let host = data_dir.join(path.trim_start_matches('/'));
+    host.join("swing.raw").is_file().then_some(path)
 }
 
 async fn build_in_container(client: &Client, container: &str) -> Result<String> {
@@ -351,6 +396,7 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
         .request(&Request::Promote {
             container: container.to_string(),
             paths: vec![path.clone()],
+            allow_existing: true,
         })
         .await?
     {

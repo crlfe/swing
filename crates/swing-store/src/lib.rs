@@ -251,10 +251,18 @@ pub async fn materialize_session(base: &Layout, session: &Layout) -> Result<()> 
 }
 
 /// Validate paths for promotion. P1 rejects replacing an existing base path.
-pub fn validate_promote_paths(base: &Layout, paths: &[String]) -> Result<()> {
+/// Validate promotion inputs and return the paths that still need importing.
+/// With `allow_existing`, paths already present in the base are skipped
+/// instead of rejected.
+pub fn validate_promote_paths(
+    base: &Layout,
+    paths: &[String],
+    allow_existing: bool,
+) -> Result<Vec<String>> {
     if paths.is_empty() {
         bail!("no paths given");
     }
+    let mut to_promote = Vec::new();
     for path in paths {
         let Some(name) = path.strip_prefix("/nix/store/") else {
             bail!("not a store path: {path}");
@@ -263,10 +271,14 @@ pub fn validate_promote_paths(base: &Layout, paths: &[String]) -> Result<()> {
             bail!("invalid store path: {path}");
         }
         if base.store().join(name).exists() {
+            if allow_existing {
+                continue;
+            }
             bail!("store path already exists in the base: {path}");
         }
+        to_promote.push(path.clone());
     }
-    Ok(())
+    Ok(to_promote)
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {

@@ -449,13 +449,26 @@ async fn handle_request(
             )
             .await?;
         }
-        Request::Promote { container, paths } => {
+        Request::Promote {
+            container,
+            paths,
+            allow_existing,
+        } => {
             let session = {
                 let guard = state.lock().await;
                 guard.get(&container).map(|c| c.session_store.clone())
             };
             let result = match session {
-                Some(session) => promote(&base_store(&args), &session, &paths, &store_lock).await,
+                Some(session) => {
+                    promote(
+                        &base_store(&args),
+                        &session,
+                        &paths,
+                        &store_lock,
+                        allow_existing,
+                    )
+                    .await
+                }
                 None => Err(anyhow::anyhow!("no such container")),
             };
             match result {
@@ -703,6 +716,7 @@ async fn create_container(
             workspace: workspace.to_string_lossy().to_string(),
             pid: child.id(),
             created_at_ms: now_ms(),
+            internal: spec.internal,
         },
         child,
         runtime_dir,
@@ -1066,9 +1080,13 @@ async fn promote(
     session: &Layout,
     paths: &[String],
     store_lock: &StoreLock,
+    allow_existing: bool,
 ) -> Result<Vec<String>> {
     let _guard = store_lock.lock().await;
-    swing_store::validate_promote_paths(base, paths)?;
+    let to_promote = swing_store::validate_promote_paths(base, paths, allow_existing)?;
+    if to_promote.is_empty() {
+        return Ok(paths.to_vec());
+    }
 
     let session_nix_store = session
         .nix_store()
@@ -1080,7 +1098,7 @@ async fn promote(
     // on missing references.
     let mut cmd = helper(session);
     cmd.arg("--").arg(&session_nix_store_c).arg("-qR");
-    for path in paths {
+    for path in &to_promote {
         cmd.arg(path);
     }
     let closure = swing_store::run_capture(cmd, None).await?;
@@ -1094,7 +1112,7 @@ async fn promote(
         bail!("closure query returned no paths");
     }
 
-    info!(paths = ?paths, closure = closure_paths.len(), "exporting paths from the session store");
+    info!(paths = ?to_promote, closure = closure_paths.len(), "exporting paths from the session store");
     let mut cmd = helper(session);
     cmd.arg("--").arg(&session_nix_store_c).arg("--export");
     for path in &closure_paths {

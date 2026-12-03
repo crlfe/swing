@@ -83,6 +83,13 @@ export async function createContainer(
   return json<ContainerInfo>(res);
 }
 
+export async function currentImage(): Promise<string | null> {
+  const body = await json<{ image: string | null }>(
+    await fetch("/api/images/current"),
+  );
+  return body.image;
+}
+
 export async function buildImage(): Promise<string> {
   const res = await fetch("/api/images", { method: "POST" });
   const body = await json<{ image: string }>(res);

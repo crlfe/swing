@@ -108,7 +108,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bootstrap", post(bootstrap))
         .route("/api/store", get(store_status))
         .route("/api/audit", get(audit))
-        .route("/api/images", post(build_image));
+        .route("/api/images", post(build_image))
+        .route("/api/images/current", get(current_image));
 
     let static_dir = web_dist_of();
     if static_dir.is_dir() {
@@ -369,7 +370,11 @@ async fn list_containers(
 ) -> Result<Json<Vec<ContainerInfo>>, ApiError> {
     let client = place_client(&state, &place).await?;
     match client.request(&Request::ListContainers).await? {
-        CoreResponse::Containers(c) => Ok(Json(c)),
+        CoreResponse::Containers(c) => Ok(Json(
+            c.into_iter()
+                .filter(|container| !container.internal)
+                .collect(),
+        )),
         other => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("unexpected response {other:?}"),
@@ -399,15 +404,17 @@ async fn create_container(
                 .lock()
                 .await
                 .insert(info.id.clone(), place.clone());
-            emit(
-                &state,
-                Event::ContainerCreated {
-                    container: info.id.clone(),
-                    place: place.clone(),
-                    tier: info.tier.as_str().into(),
-                },
-            )
-            .await;
+            if !info.internal {
+                emit(
+                    &state,
+                    Event::ContainerCreated {
+                        container: info.id.clone(),
+                        place: place.clone(),
+                        tier: info.tier.as_str().into(),
+                    },
+                )
+                .await;
+            }
             Ok(Json(info))
         }
         other => Err(ApiError::new(
@@ -684,6 +691,7 @@ async fn promote(
         .request(&Request::Promote {
             container: id,
             paths: body.paths.clone(),
+            allow_existing: false,
         })
         .await
     {
@@ -902,6 +910,14 @@ async fn send_ws_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>
                 .into(),
         ))
         .await;
+}
+
+async fn current_image(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let image = state
+        .guest_bin_dir
+        .as_deref()
+        .and_then(|guest| places::cached_image(&state.data_dir, guest));
+    Json(json!({ "image": image }))
 }
 
 async fn build_image(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {

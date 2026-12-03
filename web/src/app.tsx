@@ -9,6 +9,7 @@ import {
   bootstrapStore,
   buildImage,
   createContainer,
+  currentImage,
   createVm,
   deletePlace,
   destroyContainer,
@@ -272,6 +273,14 @@ function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
   const [image, setImage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    currentImage()
+      .then((cached) => {
+        if (cached) setImage(cached);
+      })
+      .catch(() => undefined);
+  }, []);
 
   async function build() {
     setBusy("build");
