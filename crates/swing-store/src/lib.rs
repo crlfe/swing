@@ -221,7 +221,7 @@ fn extract(tarball: &Path, cache: &Path, layout: &Layout) -> Result<PathBuf> {
     let src_store = dir.join("store");
     let status = std::process::Command::new("cp")
         .arg("-a")
-        .arg("-n")
+        .arg("--update=none")
         .arg(format!("{}/.", src_store.display()))
         .arg(layout.store())
         .status()
