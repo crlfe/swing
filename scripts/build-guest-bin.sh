@@ -3,7 +3,7 @@
 # environment. Output goes to target/<profile>/guest/ by default.
 set -euo pipefail
 
-PROFILE="${PROFILE:-debug}"
+PROFILE="${PROFILE:-release}"
 TARGET="x86_64-unknown-linux-gnu"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/target/$PROFILE/guest"

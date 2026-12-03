@@ -267,6 +267,15 @@ fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
 }
 
 pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> Result<String> {
+    let guest_version = guest_protocol_version(guest_bin)?;
+    if guest_version != swing_core::VERSION {
+        bail!(
+            "guest binaries report protocol {guest_version}, but this swing build uses {}; \
+             run scripts/build-guest-bin.sh and rebuild the image",
+            swing_core::VERSION
+        );
+    }
+
     let images = data_dir.join("images");
     std::fs::create_dir_all(&images)?;
     let fingerprint = image_fingerprint(guest_bin)?;
@@ -326,9 +335,35 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
 }
 
 pub fn cached_image(data_dir: &Path, guest_bin: &Path) -> Option<String> {
+    if guest_protocol_version(guest_bin).ok()? != swing_core::VERSION {
+        return None;
+    }
     let fingerprint = image_fingerprint(guest_bin).ok()?;
     let cache = data_dir.join("images").join(format!("{fingerprint}.path"));
     read_cached_image(data_dir, &cache)
+}
+
+fn guest_protocol_version(guest_bin: &Path) -> Result<u16> {
+    let output = std::process::Command::new(guest_bin.join("swing-supervisor"))
+        .arg("--protocol-version")
+        .output()
+        .with_context(|| {
+            format!(
+                "running {}/swing-supervisor --protocol-version",
+                guest_bin.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "{} --protocol-version failed with {}",
+            guest_bin.join("swing-supervisor").display(),
+            output.status
+        );
+    }
+    let text = String::from_utf8(output.stdout).context("protocol version was not UTF-8")?;
+    text.trim()
+        .parse()
+        .context("parsing the guest protocol version")
 }
 
 fn image_fingerprint(guest_bin: &Path) -> Result<String> {

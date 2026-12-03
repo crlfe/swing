@@ -130,8 +130,10 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
    ./scripts/build-guest-bin.sh
    ```
 
-   They land in `target/debug/guest/`. Set `SWING_GUEST_BIN_DIR` to override
-   the location. Static linking avoids depending on the host's glibc.
+   They land in `target/release/guest/` by default (`PROFILE=debug` for a
+   debug build). Set `SWING_GUEST_BIN_DIR` to override the location. Static
+   linking avoids depending on the host's glibc. The image embeds these
+   binaries, so rebuild the image after changing the guest code.
 
 2. Click **Build image** (or `POST /api/images`). This builds the repart image
    inside a container, then promotes the resulting store path. Expect a few
