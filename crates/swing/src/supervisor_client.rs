@@ -24,6 +24,7 @@ pub struct Client {
 }
 
 impl Client {
+    #[allow(dead_code)]
     pub async fn connect(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket)
             .await

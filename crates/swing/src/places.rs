@@ -21,7 +21,6 @@ pub struct Place {
 pub struct Vm {
     pub child: Child,
     pub dir: PathBuf,
-    pub control_socket: PathBuf,
     pub log: PathBuf,
 }
 
@@ -82,8 +81,9 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     let dir = data_dir.join("vms").join(&id);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let overlay = dir.join("disk.qcow2");
-    let control_socket = dir.join("control.sock");
     let log = dir.join("serial.log");
+    let (host_stream, qemu_stream) =
+        tokio::net::UnixStream::pair().context("creating the QEMU chardev socketpair")?;
 
     let status = Command::new("qemu-img")
         .arg("create")
@@ -115,28 +115,31 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     };
 
     let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(qemu_args(
-        &overlay,
-        &control_socket,
-        &log,
-        kvm,
-        firmware.as_ref(),
-    ))
-    .kill_on_drop(true);
+    cmd.args(qemu_args(&overlay, &log, kvm, firmware.as_ref(), 3));
+
+    // Hand QEMU the chardev as fd 3 instead of a filesystem socket. dup2 clears
+    // CLOEXEC; if it is already fd 3, clear CLOEXEC in place.
+    {
+        use std::os::unix::io::AsRawFd;
+        let qemu_fd = qemu_stream.as_raw_fd();
+        unsafe {
+            cmd.pre_exec(move || {
+                let rc = if qemu_fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(qemu_fd, 3)
+                };
+                if rc == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.kill_on_drop(true);
 
     let child = cmd.spawn().context("starting qemu")?;
-
-    // QEMU creates the listening socket quickly; the guest may take longer to
-    // open the virtio port, so the handshake below is what actually waits.
-    for _ in 0..200 {
-        if control_socket.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if !control_socket.exists() {
-        bail!("qemu did not create the control socket");
-    }
+    drop(qemu_stream);
 
     // Do not send the protocol handshake until the guest supervisor has opened
     // the virtio port. QEMU does not buffer data written to a virtio-serial
@@ -158,7 +161,8 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     }
 
     let client =
-        match tokio::time::timeout(Duration::from_secs(60), Client::connect(&control_socket)).await
+        match tokio::time::timeout(Duration::from_secs(60), Client::connect_stream(host_stream))
+            .await
         {
             Ok(Ok(client)) => client,
             Ok(Err(e)) => {
@@ -175,21 +179,16 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         tier: Tier::VmContainer,
         image: Some(image.to_string()),
         client,
-        vm: Some(Vm {
-            child,
-            dir,
-            control_socket,
-            log,
-        }),
+        vm: Some(Vm { child, dir, log }),
     })
 }
 
 fn qemu_args(
     overlay: &Path,
-    control: &Path,
     log: &Path,
     kvm: bool,
     firmware: Option<&(PathBuf, PathBuf)>,
+    chardev_fd: i32,
 ) -> Vec<String> {
     vec![
         "-nodefaults".into(),
@@ -206,10 +205,7 @@ fn qemu_args(
         "-drive".into(),
         format!("file={},if=virtio,format=qcow2", overlay.display()),
         "-chardev".into(),
-        format!(
-            "socket,id=swing,path={},server=on,wait=off",
-            control.display()
-        ),
+        format!("socket,id=swing,fd={chardev_fd}"),
         "-device".into(),
         "virtio-serial-pci".into(),
         "-device".into(),
@@ -505,10 +501,10 @@ mod tests {
     fn vm_has_no_network_interface() {
         let args = qemu_args(
             Path::new("/tmp/disk.qcow2"),
-            Path::new("/tmp/control.sock"),
             Path::new("/tmp/serial.log"),
             true,
             None,
+            3,
         );
         assert!(args.windows(2).any(|w| w == ["-nic", "none"]));
         assert!(!args.iter().any(|a| a == "-netdev"));
