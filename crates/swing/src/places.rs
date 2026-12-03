@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -110,6 +111,13 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
 
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(qemu_args(&overlay, &log, kvm, firmware.as_ref(), 3));
+    // Keep QEMU's own diagnostics out of the host terminal; the guest console
+    // is already written to serial.log.
+    let qemu_log = dir.join("qemu.log");
+    let qemu_out = std::fs::File::create(&qemu_log)?;
+    let qemu_err = qemu_out.try_clone()?;
+    cmd.stdout(Stdio::from(qemu_out))
+        .stderr(Stdio::from(qemu_err));
 
     // Hand QEMU the chardev as fd 3 instead of a filesystem socket.
     use std::os::unix::io::AsRawFd;
@@ -139,19 +147,27 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let client =
-        match tokio::time::timeout(Duration::from_secs(60), Client::connect_stream(host_stream))
-            .await
-        {
-            Ok(Ok(client)) => client,
-            Ok(Err(e)) => {
-                let _ = std::fs::read_to_string(&log).map(|s| {
-                    tracing::warn!(serial = %s, "guest serial log");
-                });
-                return Err(e);
-            }
-            Err(_) => bail!("timed out waiting for the guest supervisor handshake"),
-        };
+    let client = match tokio::time::timeout(
+        Duration::from_secs(60),
+        Client::connect_stream(host_stream),
+    )
+    .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => {
+            let hint = if e.to_string().contains("version_mismatch") {
+                "VM image is incompatible with this swing build; rebuild the image with the current guest binaries"
+            } else {
+                "guest supervisor handshake failed"
+            };
+            tracing::warn!("{hint}: {e:#} (serial log: {})", log.display());
+            return Err(e).with_context(|| format!("{hint} (serial log: {})", log.display()));
+        }
+        Err(_) => bail!(
+            "timed out waiting for the guest supervisor handshake (serial log: {})",
+            log.display()
+        ),
+    };
 
     Ok(Place {
         id,
