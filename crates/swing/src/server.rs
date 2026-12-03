@@ -368,11 +368,16 @@ async fn list_containers(
     State(state): State<AppState>,
     UrlPath(place): UrlPath<String>,
 ) -> Result<Json<Vec<ContainerInfo>>, ApiError> {
+    let tier = place_tier(&state, &place).await?;
     let client = place_client(&state, &place).await?;
     match client.request(&Request::ListContainers).await? {
         CoreResponse::Containers(c) => Ok(Json(
             c.into_iter()
                 .filter(|container| !container.internal)
+                .map(|mut container| {
+                    container.tier = tier;
+                    container
+                })
                 .collect(),
         )),
         other => Err(ApiError::new(

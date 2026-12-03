@@ -160,8 +160,13 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
             } else {
                 "guest supervisor handshake failed"
             };
-            tracing::warn!("{hint}: {e:#} (serial log: {})", log.display());
-            return Err(e).with_context(|| format!("{hint} (serial log: {})", log.display()));
+            tracing::warn!(
+                "{hint}: {e:#} (image: {image}; serial log: {})",
+                log.display()
+            );
+            return Err(e).with_context(|| {
+                format!("{hint} (image: {image}; serial log: {})", log.display())
+            });
         }
         Err(_) => bail!(
             "timed out waiting for the guest supervisor handshake (serial log: {})",
@@ -431,7 +436,7 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
     let text = String::from_utf8_lossy(&output);
     let hint = if text.contains("Could not resolve hostname") || text.contains("unable to download")
     {
-        "image build could not fetch nixpkgs; check network and DNS"
+        "image build could not fetch inputs; check network and DNS"
     } else {
         "image build produced no store path"
     };
@@ -458,12 +463,31 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
 
 const IMAGE_NIX: &str = r#"
 let
-  nixpkgs = builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/refs/heads/nixos-25.11.tar.gz";
+  # Pinned 2026-12-03: nixos-25.11 tip b6018f87da91d19d0ab4cf979885689b469cdd41.
+  nixpkgs = builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/b6018f87da91d19d0ab4cf979885689b469cdd41.tar.gz";
+    sha256 = "0ln4yw7z3g9lb0x081hc0pd2j1wsx2qqf6bgmwwvdbkcl4bcy1dp";
+  };
   pkgs = import nixpkgs { system = "x86_64-linux"; };
   swing = pkgs.runCommand "swing-guest" { } ''
     mkdir -p $out/bin
     install -m755 ${./bin/swing-supervisor} $out/bin/swing-supervisor
     install -m755 ${./bin/swing-executor} $out/bin/swing-executor
+  '';
+  # Pinned opencode release; patched to the guest's glibc so it runs inside
+  # containers without relying on the host FHS.
+  opencode = pkgs.runCommand "opencode-2.4.1" {
+    src = pkgs.fetchurl {
+      url = "https://github.com/anomalyco/opencode/releases/download/v2.4.1/opencode-linux-x64.tar.gz";
+      sha256 = "9ddd18e3faf64eaeccf6a0fcbc96a5c7a14520ae5fd5b61e5be51d894f478b47";
+    };
+    nativeBuildInputs = [ pkgs.patchelf ];
+  } ''
+    mkdir -p $out/bin
+    tar -xzf $src -C $out
+    mv $out/opencode $out/bin/opencode
+    patchelf --set-interpreter ${pkgs.glibc}/lib/ld-linux-x86-64.so.2 \
+      --set-rpath ${pkgs.glibc}/lib $out/bin/opencode
   '';
   system = import (nixpkgs + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
@@ -486,6 +510,7 @@ let
         documentation.enable = false;
         environment.systemPackages = with pkgs; [
           bashInteractive coreutils findutils gnugrep gnused bubblewrap swing nix
+          opencode git ripgrep
         ];
 
         # The daemon owns the store, database, and log, and performs the

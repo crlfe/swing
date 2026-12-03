@@ -29,10 +29,14 @@ harness lives in the container, so its capabilities match the code it runs.
 Remaining P2.0 follow-up: rebuild the guest image before booting an existing
 place; the image carries the matching supervisor and executor.
 
-### P2.1/P2.2 — decisions before wiring the harness
+### P2.1 — minimal harness (implemented)
 
-- Harness pinning: which opencode version/flake output is allowed, and how it is
-  promoted into the session store.
+- [x] Pin nixpkgs to `b6018f87da91d19d0ab4cf979885689b469cdd41`.
+- [x] Pin opencode 2.4.1 and install it in the guest image.
+- [x] Start `opencode --standalone` over the existing PTY from the web app.
+
+### P2.2 — decisions before wiring credentials
+
 - Model-proxy transport: HTTP endpoint shape, streaming, retries, and how the
   API key is injected without exposing it to the container.
 - Approval model: RPC shape, which actions require approval, and how diffs and
@@ -61,9 +65,8 @@ Deferred from the codebase review; none block P2.0.
       `Event::ContainerExited` are still planned; emit them or delete them.
 - [ ] Decide whether wire-level credit flow control is needed. If not, remove
       `CREDIT_WINDOW` and `Kind::WindowUpdate` and the DESIGN.md reservation.
-- [ ] Pin the nixpkgs revision used by image builds instead of tracking the
-      mutable `nixos-25.11` branch, and cache the source in the base store so
-      repeat builds work offline.
+- [x] Pin the nixpkgs revision used by image builds and cache the source in the
+      base store so repeat builds work offline.
 - [ ] Consider removing the supervisor's `--socket` debug mode once the
       inherited-fd and serial transports cover all supported places.
 

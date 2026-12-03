@@ -1,3 +1,5 @@
+declare const __SWING_WEB_BUILD__: string;
+
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -59,6 +61,7 @@ export function App() {
     () => containers.find((c) => c.id === selected) ?? null,
     [containers, selected],
   );
+  const currentPlace = places.find((p) => p.id === place) ?? null;
 
   async function refresh() {
     try {
@@ -66,8 +69,9 @@ export function App() {
       setPlaces(ps);
       setContainers(cs);
       setError(null);
-      if (selected && !cs.some((c) => c.id === selected)) setSelected(null);
-      if (!selected && cs.length > 0) setSelected(cs[0].id);
+      setSelected((prev) =>
+        prev && cs.some((c) => c.id === prev) ? prev : (cs[0]?.id ?? null),
+      );
     } catch (e) {
       setError(String(e));
     }
@@ -119,7 +123,7 @@ export function App() {
           <h1>Swing</h1>
           <p class="muted">Hermetic development environments</p>
         </div>
-        <div class="muted">prototype 1 · M4</div>
+        <div class="muted">prototype 1 · M4 · web {__SWING_WEB_BUILD__}</div>
       </header>
 
       {error && <div class="error">{error}</div>}
@@ -198,7 +202,35 @@ export function App() {
           {selectedInfo ? (
             <ContainerView key={selectedInfo.id} info={selectedInfo} />
           ) : (
-            <p class="muted">Select or create a container.</p>
+            <div class="stack">
+              <div class="row spread">
+                <h2>{place === "host" ? "Host place" : `VM ${place.slice(0, 8)}`}</h2>
+                {currentPlace && tierBadge(currentPlace.tier)}
+              </div>
+              <p class="muted">
+                {containers.length === 0
+                  ? "No containers in this place yet. Create one to get started."
+                  : "Select a container from the sidebar."}
+              </p>
+              {containers.length === 0 && (
+                <>
+                  <form class="row" onSubmit={onCreate}>
+                    <input
+                      value={newName}
+                      onInput={(e) => setNewName((e.target as HTMLInputElement).value)}
+                      placeholder="name"
+                    />
+                    <button type="submit">Create container</button>
+                  </form>
+                  {currentPlace?.tier === "vm_container" && (
+                    <p class="muted small">
+                      Select the new container, then use the Agent button in its
+                      terminal card to launch opencode.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </main>
 
@@ -351,7 +383,7 @@ function ContainerView({ info }: { info: ContainerInfo }) {
           <span class="badge">{info.network}</span>
         </div>
       </div>
-      <PtyTerminal id={info.id} />
+      <PtyTerminal id={info.id} agent={info.tier === "vm_container"} />
       <Terminal id={info.id} />
       <Promote id={info.id} />
       <FileBrowser id={info.id} />
@@ -402,7 +434,7 @@ function Promote({ id }: { id: string }) {
   );
 }
 
-function PtyTerminal({ id }: { id: string }) {
+function PtyTerminal({ id, agent }: { id: string; agent: boolean }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -461,7 +493,7 @@ function PtyTerminal({ id }: { id: string }) {
     };
   }, []);
 
-  function connect() {
+  function connect(run = command) {
     wsRef.current?.close();
     const term = termRef.current;
     if (!term) return;
@@ -479,7 +511,7 @@ function PtyTerminal({ id }: { id: string }) {
       ws.send(
         JSON.stringify({
           type: "start",
-          argv: ["sh", "-lc", command || "bash -l"],
+          argv: ["sh", "-lc", run || "bash -l"],
           rows: term.rows,
           cols: term.cols,
         }),
@@ -530,8 +562,18 @@ function PtyTerminal({ id }: { id: string }) {
           onInput={(e) => setCommand((e.target as HTMLInputElement).value)}
           placeholder="bash -l"
         />
-        <button onClick={connect} disabled={status === "connecting"}>
+        <button onClick={() => connect()} disabled={status === "connecting"}>
           {status === "connected" ? "Reconnect" : "Connect"}
+        </button>
+        <button
+          onClick={() => {
+            setCommand("opencode --standalone");
+            connect("opencode --standalone");
+          }}
+          disabled={status === "connecting" || !agent}
+          title={agent ? undefined : "Agent is only available in VM containers"}
+        >
+          Agent (opencode)
         </button>
         <button onClick={disconnect} disabled={status !== "connected"}>
           Disconnect
