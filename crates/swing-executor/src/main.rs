@@ -2,21 +2,48 @@ mod exec;
 mod fs;
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rand::RngCore;
 use swing_core::{
     accept_handshake, write_frame, ErrorBody, Frame, FrameReader, Kind, ReadMode, Request,
-    Response, Role, StreamData, TerminalSize,
+    Response, Role, StreamData, TerminalSize, TokenNotice,
 };
-use tokio::net::UnixStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{mpsc, Mutex};
+use tokio::time::interval;
 use tracing::{info, warn};
 
 use fs::SafeRoot;
 
-type Inputs = Arc<Mutex<HashMap<u32, mpsc::Sender<exec::Input>>>>;
+const MAX_PENDING_TOKENS: usize = 16;
+const TOKEN_TTL: Duration = Duration::from_secs(10);
+
+enum RawInput {
+    Data(Vec<u8>),
+    Close,
+}
+
+struct Pending {
+    socket: TcpStream,
+    listener: u32,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct Streams {
+    exec: HashMap<u32, mpsc::Sender<exec::Input>>,
+    raw: HashMap<u32, mpsc::Sender<RawInput>>,
+    listeners: HashMap<u32, mpsc::Sender<()>>,
+    pending: HashMap<String, Pending>,
+}
+
+type SharedStreams = Arc<Mutex<Streams>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -65,7 +92,7 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
         }
     });
 
-    let inputs: Inputs = Default::default();
+    let streams: SharedStreams = Default::default();
 
     loop {
         let frame = match reader.next().await {
@@ -88,9 +115,9 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
                 let stream_id = frame.stream;
                 let tx = tx.clone();
                 let root = root.clone();
-                let inputs = inputs.clone();
+                let streams = streams.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_request(request, stream_id, &tx, &root, &inputs).await {
+                    if let Err(e) = handle_request(request, stream_id, &tx, &root, &streams).await {
                         if let Ok(frame) = Frame::encode(
                             stream_id,
                             Kind::Err,
@@ -101,18 +128,24 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
                     }
                 });
             }
-            Kind::Data => {
-                if let Ok(StreamData::Stdin(data)) = frame.decode::<StreamData>() {
-                    send_input(&inputs, frame.stream, exec::Input::Stdin(data)).await;
+            Kind::Data => match frame.decode::<StreamData>() {
+                Ok(StreamData::Stdin(data)) => {
+                    send_exec(&streams, frame.stream, exec::Input::Stdin(data)).await;
                 }
-            }
+                Ok(StreamData::Raw(data)) => {
+                    send_raw(&streams, frame.stream, RawInput::Data(data)).await;
+                }
+                _ => {}
+            },
             Kind::Resize => {
                 if let Ok(size) = frame.decode::<TerminalSize>() {
-                    send_input(&inputs, frame.stream, exec::Input::Resize(size)).await;
+                    send_exec(&streams, frame.stream, exec::Input::Resize(size)).await;
                 }
             }
             Kind::Reset => {
-                send_input(&inputs, frame.stream, exec::Input::Reset).await;
+                send_exec(&streams, frame.stream, exec::Input::Reset).await;
+                send_raw(&streams, frame.stream, RawInput::Close).await;
+                close_listener(&streams, frame.stream).await;
             }
             _ => {}
         }
@@ -123,11 +156,196 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
     Ok(())
 }
 
-async fn send_input(inputs: &Inputs, stream: u32, input: exec::Input) {
-    let tx = inputs.lock().await.get(&stream).cloned();
+async fn send_exec(streams: &SharedStreams, stream: u32, input: exec::Input) {
+    let tx = streams.lock().await.exec.get(&stream).cloned();
     if let Some(tx) = tx {
         let _ = tx.send(input).await;
     }
+}
+
+async fn send_raw(streams: &SharedStreams, stream: u32, input: RawInput) {
+    let tx = streams.lock().await.raw.get(&stream).cloned();
+    if let Some(tx) = tx {
+        let _ = tx.send(input).await;
+    }
+}
+
+async fn close_listener(streams: &SharedStreams, stream: u32) {
+    let tx = streams.lock().await.listeners.get(&stream).cloned();
+    if let Some(tx) = tx {
+        let _ = tx.send(()).await;
+    }
+}
+
+async fn listen_tcp(
+    port: u16,
+    stream_id: u32,
+    tx: mpsc::Sender<Frame>,
+    streams: &SharedStreams,
+) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| format!("binding loopback TCP port {port}"))?;
+    let port = listener.local_addr()?.port();
+    let (close_tx, mut close_rx) = mpsc::channel(1);
+    streams.lock().await.listeners.insert(stream_id, close_tx);
+    tx.send(Frame::encode(
+        stream_id,
+        Kind::Resp,
+        &Response::Listening { port },
+    )?)
+    .await
+    .map_err(|_| anyhow::anyhow!("control channel closed"))?;
+
+    let mut sweep = interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = close_rx.recv() => break,
+            _ = sweep.tick() => expire_tokens(streams, stream_id).await,
+            accepted = listener.accept() => {
+                let (socket, _) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("accept failed: {e}");
+                        continue;
+                    }
+                };
+                let token = new_token();
+                {
+                    let mut state = streams.lock().await;
+                    if state.pending.len() >= MAX_PENDING_TOKENS {
+                        continue;
+                    }
+                    state.pending.insert(token.clone(), Pending {
+                        socket,
+                        listener: stream_id,
+                        created: Instant::now(),
+                    });
+                }
+                let notice = TokenNotice { listener: stream_id, token };
+                if tx.send(Frame::encode(stream_id, Kind::Token, &notice)?).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut state = streams.lock().await;
+    state.listeners.remove(&stream_id);
+    state
+        .pending
+        .retain(|_, pending| pending.listener != stream_id);
+    Ok(())
+}
+
+async fn accept_tcp(
+    listener: u32,
+    token: String,
+    stream_id: u32,
+    tx: mpsc::Sender<Frame>,
+    streams: &SharedStreams,
+) -> Result<()> {
+    let pending = streams.lock().await.pending.remove(&token);
+    let Some(pending) = pending else {
+        send_error(
+            &tx,
+            stream_id,
+            "token_not_found",
+            "unknown or expired token",
+        )
+        .await?;
+        return Ok(());
+    };
+    if pending.listener != listener || pending.created.elapsed() > TOKEN_TTL {
+        send_error(&tx, stream_id, "token_expired", "token is no longer valid").await?;
+        return Ok(());
+    }
+
+    let (input_tx, mut input_rx) = mpsc::channel(64);
+    streams.lock().await.raw.insert(stream_id, input_tx);
+    let result = bridge(pending.socket, tx.clone(), stream_id, &mut input_rx).await;
+    streams.lock().await.raw.remove(&stream_id);
+    result
+}
+
+async fn bridge(
+    socket: TcpStream,
+    tx: mpsc::Sender<Frame>,
+    stream_id: u32,
+    input: &mut mpsc::Receiver<RawInput>,
+) -> Result<()> {
+    let (mut reader, mut writer) = socket.into_split();
+    let read_tx = tx.clone();
+    let mut read_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let frame = match Frame::encode(
+                        stream_id,
+                        Kind::Data,
+                        &StreamData::Raw(buf[..n].to_vec()),
+                    ) {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    };
+                    if read_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            message = input.recv() => match message {
+                Some(RawInput::Data(data)) => {
+                    if writer.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Some(RawInput::Close) | None => break,
+            },
+            _ = &mut read_task => break,
+        }
+    }
+    read_task.abort();
+    let _ = writer.shutdown().await;
+    if let Ok(frame) = Frame::encode(stream_id, Kind::Resp, &Response::Ok) {
+        let _ = tx.send(frame).await;
+    }
+    Ok(())
+}
+
+async fn expire_tokens(streams: &SharedStreams, listener: u32) {
+    let mut state = streams.lock().await;
+    state.pending.retain(|_, pending| {
+        pending.listener != listener || pending.created.elapsed() <= TOKEN_TTL
+    });
+}
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+async fn send_error(
+    tx: &mpsc::Sender<Frame>,
+    stream_id: u32,
+    code: &str,
+    message: &str,
+) -> Result<()> {
+    tx.send(Frame::encode(
+        stream_id,
+        Kind::Err,
+        &ErrorBody::new(code, message),
+    )?)
+    .await
+    .map_err(|_| anyhow::anyhow!("control channel closed"))
 }
 
 async fn handle_request(
@@ -135,7 +353,7 @@ async fn handle_request(
     stream_id: u32,
     tx: &mpsc::Sender<Frame>,
     root: &SafeRoot,
-    inputs: &Inputs,
+    streams: &SharedStreams,
 ) -> Result<()> {
     match request {
         Request::Fs { op, .. } => {
@@ -153,10 +371,18 @@ async fn handle_request(
         }
         Request::Exec { exec, .. } => {
             let (input_tx, input_rx) = mpsc::channel(32);
-            inputs.lock().await.insert(stream_id, input_tx);
+            streams.lock().await.exec.insert(stream_id, input_tx);
             let result = exec::run(exec, root, tx.clone(), stream_id, input_rx).await;
-            inputs.lock().await.remove(&stream_id);
+            streams.lock().await.exec.remove(&stream_id);
             result?;
+        }
+        Request::ListenTcp { port, .. } => {
+            listen_tcp(port, stream_id, tx.clone(), streams).await?;
+        }
+        Request::AcceptTcp {
+            listener, token, ..
+        } => {
+            accept_tcp(listener, token, stream_id, tx.clone(), streams).await?;
         }
         other => {
             let msg = format!("executor cannot handle {other:?}");
@@ -167,4 +393,72 @@ async fn handle_request(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swing_channel::Client;
+    use swing_core::{Kind, Response, StreamData, TokenNotice};
+
+    #[tokio::test]
+    async fn listener_tokens_bridge_tcp_connections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = SafeRoot::new(tmp.path()).unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve(server, root));
+
+        let client = Client::connect_stream(client).await.unwrap();
+        let mut listener = client
+            .open_stream(&Request::ListenTcp {
+                container: "test".into(),
+                port: 0,
+            })
+            .await
+            .unwrap();
+
+        let port = match listener.recv().await.unwrap().decode::<Response>().unwrap() {
+            Response::Listening { port } => port,
+            other => panic!("unexpected response {other:?}"),
+        };
+
+        let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tcp.write_all(b"ping").await.unwrap();
+
+        let notice = match listener.recv().await.unwrap() {
+            frame => {
+                assert_eq!(frame.kind, Kind::Token);
+                frame.decode::<TokenNotice>().unwrap()
+            }
+        };
+        assert_eq!(notice.listener, listener.id);
+
+        let mut accepted = client
+            .open_stream(&Request::AcceptTcp {
+                container: "test".into(),
+                listener: listener.id,
+                token: notice.token,
+            })
+            .await
+            .unwrap();
+
+        let frame = accepted.recv().await.unwrap();
+        assert_eq!(frame.kind, Kind::Data);
+        match frame.decode::<StreamData>().unwrap() {
+            StreamData::Raw(data) => assert_eq!(data, b"ping"),
+            other => panic!("unexpected data {other:?}"),
+        }
+
+        accepted
+            .send(Kind::Data, &StreamData::Raw(b"pong".to_vec()))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        task.abort();
+    }
 }

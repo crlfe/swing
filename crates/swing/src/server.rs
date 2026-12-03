@@ -873,7 +873,7 @@ async fn exec_ws_session(socket: WebSocket, state: AppState, client: Client, con
                         if let Ok(data) = frame.decode::<StreamData>() {
                             let bytes = match data {
                                 StreamData::Stdout(bytes) | StreamData::Stderr(bytes) => bytes,
-                                StreamData::Stdin(_) => continue,
+                                StreamData::Stdin(_) | StreamData::Raw(_) => continue,
                             };
                             if sink.send(Message::Binary(bytes.into())).await.is_err() {
                                 break;

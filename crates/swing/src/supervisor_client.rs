@@ -19,7 +19,7 @@ pub fn exec(client: &Client, request: Request) -> impl Stream<Item = std::io::Re
                     let data: StreamData = frame.decode().map_err(to_io)?;
                     match data {
                         StreamData::Stdout(b) | StreamData::Stderr(b) => yield Bytes::from(b),
-                        StreamData::Stdin(_) => {}
+                        StreamData::Stdin(_) | StreamData::Raw(_) => {}
                     }
                 }
                 Some(frame) if frame.kind == Kind::Resp => {

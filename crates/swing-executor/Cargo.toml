@@ -12,10 +12,12 @@ path = "src/main.rs"
 swing-core = { path = "../swing-core" }
 anyhow.workspace = true
 libc.workspace = true
+rand.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+swing-channel = { path = "../swing-channel" }
 tempfile = "3"

@@ -332,7 +332,11 @@ async fn handle_request(
 ) -> Result<()> {
     // Fs and Exec carry opaque payloads (including multi-megabyte writes), so
     // route them before the owning match instead of cloning the request.
-    if let Request::Fs { container, .. } | Request::Exec { container, .. } = &request {
+    if let Request::Fs { container, .. }
+    | Request::Exec { container, .. }
+    | Request::ListenTcp { container, .. }
+    | Request::AcceptTcp { container, .. } = &request
+    {
         let client = {
             let guard = state.lock().await;
             guard.get(container).map(|c| c.client.clone())
@@ -498,7 +502,10 @@ async fn handle_request(
             }
         }
         // Handled before the owning match so payloads are not cloned.
-        Request::Fs { .. } | Request::Exec { .. } => unreachable!(),
+        Request::Fs { .. }
+        | Request::Exec { .. }
+        | Request::ListenTcp { .. }
+        | Request::AcceptTcp { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -553,7 +560,7 @@ async fn proxy_stream(
         let terminal = match frame.kind {
             Kind::Err => true,
             Kind::Resp => match frame.decode::<Response>() {
-                Ok(Response::ExecStarted { .. }) => false,
+                Ok(Response::ExecStarted { .. } | Response::Listening { .. }) => false,
                 _ => true,
             },
             _ => false,

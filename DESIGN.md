@@ -173,9 +173,17 @@ Connection lifecycle:
 2. Version mismatch is fatal; no negotiation in P1.
 3. Multiplexed streams follow.
 
-`Data` frames carry `StreamData` (`Stdout`, `Stderr`, or `Stdin`). PTY sessions
-add a `Resize` frame with a `TerminalSize { rows, cols }` payload. `Reset`
-cancels an active exec stream and kills its command or PTY.
+`Data` frames carry `StreamData` (`Stdout`, `Stderr`, `Stdin`, or raw bytes for
+a bidirectional connection). PTY sessions add a `Resize` frame with a
+`TerminalSize { rows, cols }` payload. `Reset` cancels an active exec stream and
+kills its command or PTY.
+
+A listener stream is opened with `ListenTcp`; the executor binds loopback-only
+and returns `Listening { port }`. Each accepted connection produces a
+single-use `Token` frame carrying a `TokenNotice { listener, token }`. The host
+can claim it with `AcceptTcp { listener, token }`, which turns that stream into
+a raw byte bridge. Tokens expire after ten seconds and a small pending-connection
+limit applies backpressure.
 
 Stream types:
 

@@ -1377,6 +1377,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "rand 0.8.8",
+ "swing-channel",
  "swing-core",
  "tempfile",
  "thiserror",

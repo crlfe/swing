@@ -50,12 +50,14 @@ Provider decision: **OpenCode Go**, model `opencode-go/deepseek-v4.1-flash`.
   `swing/0.1.0 (+https://github.com/crlfe/swing)`, rather than a generic SDK
   or HTTP-library name.
 
-Remaining decisions:
-
-- VM crossing: inherited-fd HTTP bridge (preferred; no NIC) or virtio-vsock.
-- Key source: dedicated `OPENCODE_API_KEY`/`SWING_GO_API_KEY` on the host.
-- Approval model: RPC shape, which actions require approval, and how diffs and
-  commands are surfaced to the user.
+- [x] Listener/token primitive: loopback TCP listeners, host-claimed tokens,
+      bounded pending connections, and bidirectional `StreamData::Raw` streams.
+- [ ] Host model proxy over accepted streams, with key/session/user-agent
+      injection and SSE passthrough.
+- [ ] Container OpenCode provider config pointing at the local listener.
+- [ ] End-to-end prompt test through the VM.
+- [ ] Approval model: RPC shape, which actions require approval, and how diffs
+      and commands are surfaced to the user.
 - Workspace mode: live share versus copy-and-diff for adversarial agents.
 - Transcript and budget ownership: what the proxy records, where it lives, and
   what the harness can see.

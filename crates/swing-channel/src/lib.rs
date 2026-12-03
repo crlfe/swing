@@ -135,7 +135,7 @@ impl Client {
                 };
                 let id = frame.stream;
                 let terminal = frame.kind == Kind::Err
-                    || (frame.kind == Kind::Resp && !is_exec_started(&frame));
+                    || (frame.kind == Kind::Resp && !is_non_terminal_response(&frame));
                 let sender = pending_reader.lock().await.get(&id).cloned();
                 if let Some(sender) = sender {
                     // Backpressure, not frame dropping: a dropped ExecExit
@@ -211,10 +211,10 @@ impl Client {
     }
 }
 
-fn is_exec_started(frame: &Frame) -> bool {
+fn is_non_terminal_response(frame: &Frame) -> bool {
     frame
         .decode::<Response>()
-        .map(|r| matches!(r, Response::ExecStarted { .. }))
+        .map(|r| matches!(r, Response::ExecStarted { .. } | Response::Listening { .. }))
         .unwrap_or(false)
 }
 
@@ -247,7 +247,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swing_core::{Hello, Request, Response, Role, StreamData, VERSION};
+    use swing_core::{Hello, Request, Response, Role, StreamData, TokenNotice, VERSION};
 
     #[tokio::test]
     async fn stream_sends_go_to_the_wire_and_receives_route_back() {
@@ -368,6 +368,72 @@ mod tests {
         assert_eq!(err.code(), Some("not_found"));
         assert_eq!(err.message(), "no such container");
         assert_eq!(err.to_string(), "not_found: no such container");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listening_response_and_tokens_keep_the_stream_open() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            let _hello = read_frame(&mut server_io).await.unwrap().unwrap();
+            write_frame(
+                &mut server_io,
+                &Frame::encode(
+                    0,
+                    Kind::HelloAck,
+                    &Hello {
+                        version: VERSION,
+                        role: Role::Supervisor,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let req = read_frame(&mut server_io).await.unwrap().unwrap();
+            for frame in [
+                Frame::encode(req.stream, Kind::Resp, &Response::Listening { port: 1234 }).unwrap(),
+                Frame::encode(
+                    req.stream,
+                    Kind::Token,
+                    &TokenNotice {
+                        listener: req.stream,
+                        token: "abc123".into(),
+                    },
+                )
+                .unwrap(),
+                Frame::encode(req.stream, Kind::Resp, &Response::Ok).unwrap(),
+            ] {
+                write_frame(&mut server_io, &frame).await.unwrap();
+            }
+        });
+
+        let client = Client::connect_stream(client_io).await.unwrap();
+        let mut stream = client
+            .open_stream(&Request::ListenTcp {
+                container: "test".into(),
+                port: 0,
+            })
+            .await
+            .unwrap();
+
+        let frame = stream.recv().await.unwrap();
+        assert!(matches!(
+            frame.decode::<Response>().unwrap(),
+            Response::Listening { port: 1234 }
+        ));
+
+        let frame = stream.recv().await.unwrap();
+        assert_eq!(frame.kind, Kind::Token);
+        let notice: TokenNotice = frame.decode().unwrap();
+        assert_eq!(notice.listener, stream.id);
+        assert_eq!(notice.token, "abc123");
+
+        let frame = stream.recv().await.unwrap();
+        assert!(matches!(frame.decode::<Response>().unwrap(), Response::Ok));
 
         server.await.unwrap();
     }

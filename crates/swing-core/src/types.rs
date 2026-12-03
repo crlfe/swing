@@ -183,6 +183,18 @@ pub enum Request {
         container: String,
         exec: ExecRequest,
     },
+    /// Open a loopback TCP listener inside the container. The listener stream
+    /// returns `Response::Listening` and then `Kind::Token` notifications.
+    ListenTcp {
+        container: String,
+        port: u16,
+    },
+    /// Attach the accepted connection identified by `token` to this stream.
+    AcceptTcp {
+        container: String,
+        listener: u32,
+        token: String,
+    },
     Promote {
         container: String,
         paths: Vec<String>,
@@ -203,6 +215,7 @@ pub enum Response {
     Fs(FsResult),
     ExecStarted { pid: u32 },
     ExecExit { code: i32 },
+    Listening { port: u16 },
     Promoted { paths: Vec<String> },
     StoreStatus(StoreStatus),
 }
@@ -227,6 +240,14 @@ pub enum StreamData {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     Stdin(Vec<u8>),
+    /// Raw bytes for a bidirectional connection stream.
+    Raw(Vec<u8>),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TokenNotice {
+    pub listener: u32,
+    pub token: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

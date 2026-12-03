@@ -8,7 +8,7 @@ use crate::types::{ErrorBody, Hello, Role};
 /// Wire-compatibility version. Bump this whenever a protocol type or frame
 /// kind changes: postcard is not self-describing, so field additions are not
 /// forward/backward compatible.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const CHUNK: usize = 256 * 1024;
 pub const CREDIT_WINDOW: usize = 1024 * 1024;
@@ -28,6 +28,9 @@ pub enum Kind {
     Reset = 7,
     WindowUpdate = 8,
     Resize = 9,
+    /// Notification that a listener accepted a connection. The payload is a
+    /// `TokenNotice`; the host can claim the connection with `AcceptTcp`.
+    Token = 10,
 }
 
 impl Kind {
@@ -42,6 +45,7 @@ impl Kind {
             7 => Kind::Reset,
             8 => Kind::WindowUpdate,
             9 => Kind::Resize,
+            10 => Kind::Token,
             other => bail!("unknown frame kind {other}"),
         })
     }
