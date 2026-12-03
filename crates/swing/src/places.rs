@@ -333,12 +333,18 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
         output.extend_from_slice(&chunk?);
     }
     let text = String::from_utf8_lossy(&output);
+    let hint = if text.contains("Could not resolve hostname") || text.contains("unable to download")
+    {
+        "image build could not fetch nixpkgs; check network and DNS"
+    } else {
+        "image build produced no store path"
+    };
     let path = text
         .lines()
         .rev()
         .map(str::trim)
         .find(|line| line.starts_with("/nix/store/"))
-        .with_context(|| format!("image build produced no store path:\n{text}"))?
+        .with_context(|| format!("{hint}:\n{text}"))?
         .to_string();
 
     match client

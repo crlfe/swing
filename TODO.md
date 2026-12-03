@@ -61,6 +61,9 @@ Deferred from the codebase review; none block P2.0.
       `Event::ContainerExited` are still planned; emit them or delete them.
 - [ ] Decide whether wire-level credit flow control is needed. If not, remove
       `CREDIT_WINDOW` and `Kind::WindowUpdate` and the DESIGN.md reservation.
+- [ ] Pin the nixpkgs revision used by image builds instead of tracking the
+      mutable `nixos-25.11` branch, and cache the source in the base store so
+      repeat builds work offline.
 - [ ] Consider removing the supervisor's `--socket` debug mode once the
       inherited-fd and serial transports cover all supported places.
 

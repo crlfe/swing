@@ -780,6 +780,64 @@ fn spawn_direct(
     Ok(child)
 }
 
+/// Bind a host `/etc` file into the sandbox without following a broken
+/// container-side symlink. `/etc/resolv.conf` is commonly a symlink into
+/// `/run`, which is not part of the sandbox; bind the resolved target at the
+/// symlink's target path instead of trying to mount over the link itself.
+fn bind_host_etc_file(cmd: &mut Command, rootfs: Option<&str>, name: &str) {
+    let host = Path::new("/etc").join(name);
+    let Ok(source) = std::fs::canonicalize(&host) else {
+        return;
+    };
+    let container = Path::new("/etc").join(name);
+    let actual = match rootfs {
+        Some(root) => Path::new(root).join("etc").join(name),
+        None => container.clone(),
+    };
+
+    match std::fs::symlink_metadata(&actual) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let Ok(link) = std::fs::read_link(&actual) else {
+                return;
+            };
+            let target = resolve_link(Path::new("/etc"), &link);
+            let mut parents: Vec<&Path> = target.ancestors().skip(1).collect();
+            parents.reverse();
+            for parent in parents {
+                if parent != Path::new("/") {
+                    cmd.arg("--dir").arg(parent);
+                }
+            }
+            cmd.arg("--ro-bind").arg(source).arg(target);
+        }
+        Ok(_) => {
+            cmd.arg("--ro-bind").arg(source).arg(container);
+        }
+        Err(_) => {}
+    }
+}
+
+fn resolve_link(base: &Path, link: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = if link.is_absolute() {
+        std::path::PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for component in link.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
 fn spawn_bwrap(
     runtime_dir: &Path,
     workspace: &Path,
@@ -824,6 +882,11 @@ fn spawn_bwrap(
                 .arg("/run/current-system/sw")
                 .arg("/run/current-system/sw");
         }
+    }
+
+    if network == Network::Unrestricted {
+        bind_host_etc_file(&mut cmd, rootfs, "resolv.conf");
+        bind_host_etc_file(&mut cmd, rootfs, "hosts");
     }
 
     match &store.host_store {
@@ -892,11 +955,13 @@ fn spawn_bwrap(
             "experimental-features = nix-command flakes\n"
         } else if store.no_sandbox {
             // Trusted image builds need devices (KVM) and an inner VM.
-            "sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
+            "sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\nconnect-timeout = 30\nfiletransfer-retry-attempts = 10\nfiletransfer-retry-delay = 500\n"
         } else {
             // Single-user Nix creates a user namespace for the build, so the
             // sandbox works inside bwrap even though bwrap dropped all caps.
-            "sandbox = true\nsandbox-fallback = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
+            // Longer network timeouts keep a transient DNS blip from aborting
+            // the first image build (which may need to fetch nixpkgs).
+            "sandbox = true\nsandbox-fallback = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\nconnect-timeout = 30\nfiletransfer-retry-attempts = 10\nfiletransfer-retry-delay = 500\n"
         })
         .arg("--setenv")
         .arg("SWING_CONTROL_FD")
@@ -1051,4 +1116,35 @@ async fn promote(
         }
     }
     Ok(paths.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_relative_etc_symlink() {
+        assert_eq!(
+            resolve_link(
+                Path::new("/etc"),
+                Path::new("../run/systemd/resolve/stub-resolv.conf")
+            ),
+            Path::new("/run/systemd/resolve/stub-resolv.conf")
+        );
+    }
+
+    #[test]
+    fn resolves_absolute_and_nested_symlink() {
+        assert_eq!(
+            resolve_link(
+                Path::new("/etc"),
+                Path::new("/run/systemd/resolve/resolv.conf")
+            ),
+            Path::new("/run/systemd/resolve/resolv.conf")
+        );
+        assert_eq!(
+            resolve_link(Path::new("/etc"), Path::new("resolv.conf.bak")),
+            Path::new("/etc/resolv.conf.bak")
+        );
+    }
 }
