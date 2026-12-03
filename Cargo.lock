@@ -1273,6 +1273,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "swing-channel",
  "swing-core",
  "tokio",
  "tower",
@@ -1280,6 +1281,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "swing-channel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "swing-core",
+ "tokio",
 ]
 
 [[package]]
@@ -1299,6 +1310,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "libc",
  "serde",
  "swing-core",
  "tempfile",
@@ -1325,8 +1337,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "postcard",
  "serde",
+ "swing-channel",
  "swing-core",
  "swing-store",
  "tokio",

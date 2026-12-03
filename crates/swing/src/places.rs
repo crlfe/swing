@@ -346,7 +346,7 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
         },
     };
 
-    let stream = client.exec(request);
+    let stream = crate::supervisor_client::exec(client, request);
     pin_mut!(stream);
     let mut output = Vec::new();
     while let Some(chunk) = stream.next().await {

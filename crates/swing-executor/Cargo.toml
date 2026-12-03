@@ -12,6 +12,7 @@ path = "src/main.rs"
 swing-core = { path = "../swing-core" }
 anyhow.workspace = true
 bytes.workspace = true
+libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

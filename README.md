@@ -176,9 +176,9 @@ scripts/smoke.sh         M0 end-to-end check
 ## Protocol
 
 Frames are `[len u32][stream u32][type u16][payload]`, big-endian, maximum
-4 MiB, with `postcard`-encoded payloads. The same framing is used over Unix
-sockets today and over virtio-serial in the VM tier later. See
-[DESIGN.md](DESIGN.md) §5.3.
+4 MiB, with `postcard`-encoded payloads. `swing-channel` multiplexes logical
+streams over any byte stream: an inherited fd on the host, virtio-serial in the
+VM tier, and stdio for a future SSH place. See [DESIGN.md](DESIGN.md) §5.3.
 
 ## Isolation inside a VM
 

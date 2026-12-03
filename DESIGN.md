@@ -86,10 +86,10 @@ browser (Vite + Preact)
    │  HTTP + token/cookie
    ▼
 swing (Rust: CLI + localhost server + event log)
-   │  SWP over Unix socket        ┌─ future: SWP over ssh stdio
+   │  SWP over inherited fd (3)   ┌─ future: SWP over ssh stdio
    ▼                             │
 swing-supervisor (host or VM) ───┘
-   │  SWP over Unix socket
+   │  SWP over inherited fd (3)
    ├── swing-executor (container A)
    └── swing-executor (container B)
         each executor is PID 1 inside bwrap
@@ -129,14 +129,22 @@ enum Place {
 
 | Place | Transport |
 | --- | --- |
-| Host | Unix socket in `$XDG_RUNTIME_DIR/swing/` |
+| Host | inherited socketpair end, fd 3 (`--control-fd 3`) |
 | VM | virtio-serial port `swing.control` |
 | SSH (future) | stdio of `ssh host swing-supervisor --stdio` |
 
 Transports are byte streams; the framing layer is identical for all three.
 No transport is allowed to change protocol semantics. One connection carries
 many logical streams, so the host multiplexes container, filesystem, and exec
-requests by stream ID.
+requests by stream ID. `swing-channel` implements this multiplexer generically
+over `AsyncRead + AsyncWrite`, so the same code serves fds, the serial port,
+and future stdio transports.
+
+Passing the host channel as an fd, rather than binding a Unix socket, keeps the
+control plane off the filesystem: there is no socket path to connect to and no
+local connect surface that bypasses the HTTP token. The supervisor and executor
+receive fd 3 via `pre_exec`/bwrap; each sets `FD_CLOEXEC` after adopting it so
+spawned commands cannot inherit the control channel.
 
 The guest supervisor runs with `--serial /dev/virtio-ports/swing.control`. A
 virtio-serial port returns a zero-length read when the host has not written
@@ -217,7 +225,9 @@ bwrap --unshare-all --die-with-parent --new-session \
 - In a NixOS guest, `/run/current-system/sw` and the guest's `/nix/store` are
   bound read-only so the container can use system tools without a NIC.
 - The runtime directory is bound at `/run/swing`; the executor is placed there
-  by the supervisor and serves `Fs`/`Exec` on a Unix socket in that directory.
+  by the supervisor. The supervisor passes the executor one end of a socketpair
+  as fd 3, and the executor serves multiplexed `Fs`/`Exec` streams over it.
+  No control socket is created on disk.
 - Guest binaries are built with `-C target-feature=+crt-static` so they do not
   depend on the host's glibc. `scripts/build-guest-bin.sh` produces them.
 

@@ -1,15 +1,16 @@
 mod exec;
 mod fs;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use swing_core::{
     read_frame, write_frame, ErrorBody, Frame, Hello, Kind, Request, Response, Role, VERSION,
 };
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixStream;
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use fs::SafeRoot;
 
@@ -22,119 +23,129 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let socket = std::env::var("SWING_CONTROL_SOCK").context("SWING_CONTROL_SOCK is not set")?;
     let workspace = std::env::var("SWING_WORKSPACE").unwrap_or_else(|_| "/workspace".into());
-
     let root = SafeRoot::new(PathBuf::from(&workspace))
         .with_context(|| format!("opening workspace {workspace}"))?;
     info!(root = %root.root().display(), "executor starting");
 
-    prepare_socket_path(Path::new(&socket))?;
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("binding control socket {socket}"))?;
+    let fd: i32 = std::env::var("SWING_CONTROL_FD")
+        .unwrap_or_else(|_| "3".into())
+        .parse()
+        .context("parsing SWING_CONTROL_FD")?;
 
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                error!("accept failed: {e}");
-                continue;
-            }
-        };
-        let root = root.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(stream, root).await {
-                warn!("connection ended: {e:#}");
-            }
-        });
+    use std::os::unix::io::FromRawFd;
+    let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    std_stream
+        .set_nonblocking(true)
+        .context("setting the control fd nonblocking")?;
+    // Container commands must never inherit the control channel.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("setting CLOEXEC on the control fd");
     }
+    let stream = UnixStream::from_std(std_stream).context("adopting the control fd")?;
+
+    serve(stream, root).await
 }
 
-fn prepare_socket_path(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    handshake(&mut reader, &mut writer).await?;
+
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                warn!("read failed: {e:#}");
+                break;
+            }
+        };
+        match frame.kind {
+            Kind::Req => {
+                let request: Request = match frame.decode() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("bad request: {e:#}");
+                        continue;
+                    }
+                };
+                let stream_id = frame.stream;
+                let tx = tx.clone();
+                let root = root.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_request(request, stream_id, &tx, &root).await {
+                        if let Ok(frame) = Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("executor", format!("{e:#}")),
+                        ) {
+                            let _ = tx.send(frame).await;
+                        }
+                    }
+                });
+            }
+            Kind::Reset => { /* cancellation is handled in the exec/PTY layer later */ }
+            Kind::Data => { /* stdout only for now; stdin is the PTY layer */ }
+            _ => {}
+        }
     }
-    // A stale socket from a previous process is not an error.
-    let _ = std::fs::remove_file(path);
+
+    drop(tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
-async fn handle(mut stream: UnixStream, root: SafeRoot) -> Result<()> {
-    handshake(&mut stream).await?;
-
-    let frame = match read_frame(&mut stream).await? {
-        Some(f) => f,
-        None => return Ok(()),
-    };
-    if frame.kind != Kind::Req {
-        bail!("expected request, got {:?}", frame.kind);
-    }
-    let req: Request = frame.decode()?;
-    let stream_id = frame.stream;
-
-    match req {
+async fn handle_request(
+    request: Request,
+    stream_id: u32,
+    tx: &mpsc::Sender<Frame>,
+    root: &SafeRoot,
+) -> Result<()> {
+    match request {
         Request::Fs { op, .. } => {
-            let resp = match root.apply(op).await {
-                Ok(r) => Frame::encode(stream_id, Kind::Resp, &Response::Fs(r))?,
+            let frame = match root.apply(op).await {
+                Ok(result) => Frame::encode(stream_id, Kind::Resp, &Response::Fs(result))?,
                 Err(e) => Frame::encode(
                     stream_id,
                     Kind::Err,
                     &ErrorBody::new(e.code(), e.to_string()),
                 )?,
             };
-            write_frame(&mut stream, &resp).await?;
+            tx.send(frame)
+                .await
+                .map_err(|_| anyhow::anyhow!("control channel closed"))?;
         }
         Request::Exec { exec, .. } => {
-            let (tx, mut rx) = mpsc::channel::<Frame>(256);
-            let (mut reader, writer) = stream.into_split();
-            let writer_task = tokio::spawn(async move {
-                let mut writer = writer;
-                while let Some(frame) = rx.recv().await {
-                    if write_frame(&mut writer, &frame).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            let run = exec::run(exec, &root, tx, stream_id);
-            tokio::pin!(run);
-
-            // Read until the command finishes, discarding stdin for now.
-            let result = loop {
-                tokio::select! {
-                    r = &mut run => break r,
-                    frame = read_frame(&mut reader) => {
-                        match frame {
-                            Ok(Some(f)) if f.kind == Kind::Reset => {
-                                // Best-effort cancellation: the writer closing ends the command.
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => {}
-                            Err(_) => {}
-                        }
-                    }
-                }
-            };
-
-            let _ = writer_task.await;
-            if let Err(e) = result {
-                error!("exec failed: {e:#}");
-            }
+            exec::run(exec, root, tx.clone(), stream_id).await?;
         }
         other => {
             let msg = format!("executor cannot handle {other:?}");
             let frame = Frame::encode(stream_id, Kind::Err, &ErrorBody::new("unsupported", msg))?;
-            write_frame(&mut stream, &frame).await?;
+            tx.send(frame)
+                .await
+                .map_err(|_| anyhow::anyhow!("control channel closed"))?;
         }
     }
     Ok(())
 }
 
-async fn handshake(stream: &mut UnixStream) -> Result<()> {
-    let frame = read_frame(stream)
+async fn handshake<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let frame = read_frame(reader)
         .await?
-        .context("connection closed during handshake")?;
+        .context("control channel closed during handshake")?;
     if frame.kind != Kind::Hello {
         bail!("expected hello, got {:?}", frame.kind);
     }
@@ -148,7 +159,7 @@ async fn handshake(stream: &mut UnixStream) -> Result<()> {
                 format!("client version {} != {}", hello.version, VERSION),
             ),
         )?;
-        write_frame(stream, &err).await?;
+        write_frame(writer, &err).await?;
         bail!("version mismatch");
     }
     let ack = Frame::encode(
@@ -159,6 +170,6 @@ async fn handshake(stream: &mut UnixStream) -> Result<()> {
             role: Role::Executor,
         },
     )?;
-    write_frame(stream, &ack).await?;
+    write_frame(writer, &ack).await?;
     Ok(())
 }

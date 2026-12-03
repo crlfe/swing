@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/swing-core",
+    "crates/swing-channel",
     "crates/swing-store",
     "crates/swing-supervisor",
     "crates/swing-executor",

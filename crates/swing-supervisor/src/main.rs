@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use swing_channel::Client;
 use swing_core::{
     now_ms, read_frame, write_frame, ContainerInfo, ContainerSpec, ContainerStatus, ErrorBody,
     Frame, Hello, Kind, Limits, Network, Request, Response, Role, StoreStatus, VERSION,
@@ -40,7 +42,7 @@ struct Container {
     info: ContainerInfo,
     child: Child,
     runtime_dir: PathBuf,
-    control_socket: PathBuf,
+    client: Arc<Client>,
     session_store: Layout,
 }
 
@@ -416,12 +418,22 @@ async fn handle_request(
             }
         }
         Request::Fs { container, .. } | Request::Exec { container, .. } => {
-            let socket = {
+            let client = {
                 let guard = state.lock().await;
-                guard.get(&container).map(|c| c.control_socket.clone())
+                guard.get(&container).map(|c| c.client.clone())
             };
-            match socket {
-                Some(socket) => proxy(tx, stream_id, &socket, forward).await?,
+            match client {
+                Some(client) => {
+                    if let Err(e) = proxy(tx, stream_id, &client, forward).await {
+                        let frame = Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("executor", format!("{e:#}")),
+                        )?;
+                        // The host may already be gone; the error is advisory.
+                        let _ = send(tx, frame).await;
+                    }
+                }
                 None => {
                     send(
                         tx,
@@ -514,32 +526,21 @@ async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<()> {
 async fn proxy(
     tx: &mpsc::Sender<Frame>,
     host_stream: u32,
-    socket: &Path,
+    client: &Client,
     request: Request,
 ) -> Result<()> {
-    use tokio::net::UnixStream;
-    let mut exec = UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("connecting to executor at {}", socket.display()))?;
-    client_handshake(&mut exec).await?;
-
-    let req = Frame::encode(0, Kind::Req, &request)?;
-    write_frame(&mut exec, &req).await?;
+    let mut exec = client.open_stream(&request).await?;
 
     loop {
-        let frame = match read_frame(&mut exec).await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => {
-                send(
-                    tx,
-                    Frame::encode(
-                        host_stream,
-                        Kind::Err,
-                        &ErrorBody::new("executor", format!("{e:#}")),
-                    )?,
-                )
-                .await?;
+        let frame = match exec.recv().await {
+            Some(f) => f,
+            None => {
+                let frame = Frame::encode(
+                    host_stream,
+                    Kind::Err,
+                    &ErrorBody::new("executor", "executor closed the control channel"),
+                )?;
+                let _ = send(tx, frame).await;
                 break;
             }
         };
@@ -601,7 +602,6 @@ async fn create_container(
     let runtime_dir = args.data_dir.join("run").join(&id);
     std::fs::create_dir_all(&runtime_dir)
         .with_context(|| format!("creating runtime dir {}", runtime_dir.display()))?;
-    let control_socket = runtime_dir.join("control.sock");
     let bin_dir = runtime_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
     let runtime_executor = bin_dir.join("swing-executor");
@@ -672,21 +672,41 @@ async fn create_container(
         .clone()
         .or_else(|| std::env::var("SWING_ROOTFS").ok());
 
-    let child = if args.unsafe_direct {
-        spawn_direct(&args.executor, &control_socket, &workspace, &store)?
+    let (client_stream, child_stream) =
+        tokio::net::UnixStream::pair().context("creating the executor channel")?;
+    let mut child = if args.unsafe_direct {
+        spawn_direct(&args.executor, &workspace, &store, child_stream)?
     } else {
         spawn_bwrap(
-            &control_socket,
+            &runtime_dir,
             &workspace,
             rootfs.as_deref(),
             spec.network,
             &store,
+            child_stream,
         )?
     };
 
     apply_cgroup(&id, child.id(), &spec.limits);
 
-    let mut container = Container {
+    let client = match tokio::time::timeout(
+        Duration::from_secs(10),
+        Client::connect_stream(client_stream),
+    )
+    .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(e).context("executor handshake failed");
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!("timed out waiting for the executor handshake");
+        }
+    };
+
+    let container = Container {
         info: ContainerInfo {
             id: id.clone(),
             name: spec.name.clone(),
@@ -699,28 +719,9 @@ async fn create_container(
         },
         child,
         runtime_dir,
-        control_socket,
+        client: Arc::new(client),
         session_store: session,
     };
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if container.control_socket.exists()
-            && tokio::net::UnixStream::connect(&container.control_socket)
-                .await
-                .is_ok()
-        {
-            break;
-        }
-        if let Some(status) = container.child.try_wait()? {
-            bail!("executor exited during startup with {status}");
-        }
-        if tokio::time::Instant::now() > deadline {
-            let _ = container.child.kill().await;
-            bail!("timed out waiting for executor");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 
     let info = container.info.clone();
     state.lock().await.insert(id, container);
@@ -771,33 +772,51 @@ fn remove_cgroup(id: &str) {
     }
 }
 
+fn pass_fd_as_3(cmd: &mut Command, fd: i32) {
+    unsafe {
+        cmd.pre_exec(move || {
+            let rc = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 3)
+            };
+            if rc == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn spawn_direct(
     executor: &Path,
-    socket: &Path,
     workspace: &Path,
     store: &SandboxStore,
+    control: tokio::net::UnixStream,
 ) -> Result<Child> {
     let mut cmd = Command::new(executor);
-    cmd.env("SWING_CONTROL_SOCK", socket)
+    cmd.env("SWING_CONTROL_FD", "3")
         .env("SWING_WORKSPACE", workspace)
         .kill_on_drop(true);
     if let Some(bin) = &store.nix_bin {
         cmd.env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", bin));
     }
+    pass_fd_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd
         .spawn()
         .with_context(|| format!("starting executor {}", executor.display()))?;
+    drop(control);
     Ok(child)
 }
 
 fn spawn_bwrap(
-    socket: &Path,
+    runtime_dir: &Path,
     workspace: &Path,
     rootfs: Option<&str>,
     network: Network,
     store: &SandboxStore,
+    control: tokio::net::UnixStream,
 ) -> Result<Child> {
-    let runtime_dir = socket.parent().context("control socket has no parent")?;
     let mut cmd = Command::new("bwrap");
     cmd.arg("--unshare-all")
         .arg("--die-with-parent")
@@ -909,8 +928,8 @@ fn spawn_bwrap(
             "sandbox = true\nsandbox-fallback = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
         })
         .arg("--setenv")
-        .arg("SWING_CONTROL_SOCK")
-        .arg("/run/swing/control.sock")
+        .arg("SWING_CONTROL_FD")
+        .arg("3")
         .arg("--setenv")
         .arg("SWING_WORKSPACE")
         .arg("/workspace");
@@ -937,7 +956,9 @@ fn spawn_bwrap(
         cmd.uid(1000).gid(1000);
     }
 
+    pass_fd_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd.kill_on_drop(true).spawn().context("starting bwrap")?;
+    drop(control);
     Ok(child)
 }
 
@@ -1095,29 +1116,6 @@ where
     )?;
     write_frame(writer, &ack).await?;
     Ok(())
-}
-
-async fn client_handshake(stream: &mut tokio::net::UnixStream) -> Result<()> {
-    let hello = Frame::encode(
-        0,
-        Kind::Hello,
-        &Hello {
-            version: VERSION,
-            role: Role::Client,
-        },
-    )?;
-    write_frame(stream, &hello).await?;
-    let frame = read_frame(stream)
-        .await?
-        .context("executor closed during handshake")?;
-    match frame.kind {
-        Kind::HelloAck => Ok(()),
-        Kind::Err => {
-            let e: ErrorBody = frame.decode()?;
-            bail!("executor rejected handshake: {} ({})", e.message, e.code)
-        }
-        other => bail!("unexpected handshake frame {other:?}"),
-    }
 }
 
 #[cfg(test)]

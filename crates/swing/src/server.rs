@@ -584,10 +584,13 @@ async fn exec(
         },
     )
     .await;
-    let stream = client.exec(Request::Exec {
-        container: id,
-        exec,
-    });
+    let stream = crate::supervisor_client::exec(
+        &client,
+        Request::Exec {
+            container: id,
+            exec,
+        },
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
