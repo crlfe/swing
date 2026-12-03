@@ -321,6 +321,8 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
             cwd: None,
             env: Vec::new(),
             timeout_ms: None,
+            pty: false,
+            size: None,
         },
     };
 

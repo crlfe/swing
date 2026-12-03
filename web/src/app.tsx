@@ -1,3 +1,5 @@
+import { Terminal as XTerm } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ContainerInfo,
@@ -340,6 +342,7 @@ function ContainerView({ info }: { info: ContainerInfo }) {
           <span class="badge">{info.network}</span>
         </div>
       </div>
+      <PtyTerminal id={info.id} />
       <Terminal id={info.id} />
       <Promote id={info.id} />
       <FileBrowser id={info.id} />
@@ -386,6 +389,146 @@ function Promote({ id }: { id: string }) {
         </button>
       </div>
       {note && <div class="note">{note}</div>}
+    </section>
+  );
+}
+
+function PtyTerminal({ id }: { id: string }) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const [command, setCommand] = useState("bash -l");
+  const [status, setStatus] = useState("disconnected");
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const term = new XTerm({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+      theme: { background: "#0b0d11" },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    fit.fit();
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const observer = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch {
+        /* the terminal may be closing */
+      }
+    });
+    observer.observe(host);
+
+    const dataSub = term.onData((data) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(new TextEncoder().encode(data));
+      }
+    });
+    const resizeSub = term.onResize(({ rows, cols }) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "resize", rows, cols }));
+      }
+    });
+
+    return () => {
+      observer.disconnect();
+      dataSub.dispose();
+      resizeSub.dispose();
+      wsRef.current?.close();
+      wsRef.current = null;
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+  }, []);
+
+  function connect() {
+    wsRef.current?.close();
+    const term = termRef.current;
+    if (!term) return;
+    term.reset();
+    setStatus("connecting");
+
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(
+      `${scheme}://${location.host}/api/containers/${id}/exec/ws`,
+    );
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          argv: ["sh", "-lc", command || "bash -l"],
+          rows: term.rows,
+          cols: term.cols,
+        }),
+      );
+      setStatus("connected");
+      term.focus();
+    };
+    ws.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        try {
+          const message = JSON.parse(event.data);
+          if (message.type === "exit") {
+            setStatus(`exited (${message.code})`);
+          } else if (message.type === "error") {
+            term.write(`\r\n[error] ${message.message}\r\n`);
+            setStatus("error");
+          }
+        } catch {
+          /* ignore unknown text frames */
+        }
+        return;
+      }
+      term.write(new Uint8Array(event.data));
+    };
+    ws.onclose = () => {
+      setStatus((prev) => (prev === "connected" ? "disconnected" : prev));
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+    ws.onerror = () => setStatus("error");
+  }
+
+  function disconnect() {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setStatus("disconnected");
+  }
+
+  return (
+    <section class="card">
+      <div class="row spread">
+        <h3>Interactive terminal</h3>
+        <span class="muted small">{status}</span>
+      </div>
+      <div class="row">
+        <input
+          class="mono grow"
+          value={command}
+          onInput={(e) => setCommand((e.target as HTMLInputElement).value)}
+          placeholder="bash -l"
+        />
+        <button onClick={connect} disabled={status === "connecting"}>
+          {status === "connected" ? "Reconnect" : "Connect"}
+        </button>
+        <button onClick={disconnect} disabled={status !== "connected"}>
+          Disconnect
+        </button>
+      </div>
+      <div class="xterm-shell" ref={hostRef} />
     </section>
   );
 }

@@ -173,13 +173,17 @@ Connection lifecycle:
 2. Version mismatch is fatal; no negotiation in P1.
 3. Multiplexed streams follow.
 
+`Data` frames carry `StreamData` (`Stdout`, `Stderr`, or `Stdin`). PTY sessions
+add a `Resize` frame with a `TerminalSize { rows, cols }` payload. `Reset`
+cancels an active exec stream and kills its command or PTY.
+
 Stream types:
 
 | Type | Direction | Purpose |
 | --- | --- | --- |
 | `Control` | swing ↔ supervisor | Create/destroy/list containers, place status |
 | `Fs` | swing → executor | List, stat, read, write, mkdir, rename, remove |
-| `Exec` | swing → executor | Spawn, stdin, stdout, stderr, signal, exit |
+| `Exec` | swing → executor | Spawn, PTY, stdin, stdout, stderr, resize, exit |
 | `Store` | supervisor → swing | Promotion requests and results |
 | `Event` | supervisor → swing | Container/place state changes |
 

@@ -8,11 +8,12 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use swing_channel::Client;
 use swing_core::{
-    now_ms, read_frame, write_frame, ContainerInfo, ContainerSpec, ContainerStatus, ErrorBody,
-    Frame, Hello, Kind, Limits, Network, Request, Response, Role, StoreStatus, VERSION,
+    accept_handshake, now_ms, write_frame, ContainerInfo, ContainerSpec, ContainerStatus,
+    ErrorBody, Frame, FrameReader, Kind, Limits, Network, ReadMode, Request, Response, Role,
+    StoreStatus,
 };
 use swing_store::Layout;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
@@ -48,6 +49,14 @@ struct Container {
 
 type State = Arc<Mutex<HashMap<String, Container>>>;
 type StoreLock = Arc<Mutex<()>>;
+type Forwards = Arc<Mutex<HashMap<u32, Forward>>>;
+
+/// Maps a host stream id to the executor stream carrying the same request.
+#[derive(Clone)]
+struct Forward {
+    client: Client,
+    stream: u32,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -165,93 +174,15 @@ fn base_store(args: &Args) -> Layout {
     Layout::new(args.data_dir.join("nix"))
 }
 
-/// Buffered frame reader for character devices. virtio-serial returns 0 when
-/// the host has not written anything yet; that is not EOF, so we keep the
-/// partial buffer and wait.
-struct Framer {
-    buf: Vec<u8>,
-}
-
-impl Framer {
-    fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-
-    fn try_parse(&mut self) -> Result<Option<Frame>> {
-        if self.buf.len() < 10 {
-            return Ok(None);
-        }
-        let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
-        if len < 6 {
-            bail!("invalid frame length {len}");
-        }
-        if len > swing_core::MAX_FRAME {
-            bail!("frame too large: {len}");
-        }
-        let total = 4 + len;
-        if self.buf.len() < total {
-            return Ok(None);
-        }
-        let stream = u32::from_be_bytes(self.buf[4..8].try_into().unwrap());
-        let kind = Kind::from_u16(u16::from_be_bytes(self.buf[8..10].try_into().unwrap()))?;
-        let payload = self.buf[10..total].to_vec();
-        self.buf.drain(..total);
-        Ok(Some(Frame::new(stream, kind, payload)))
-    }
-
-    async fn next<R>(&mut self, reader: &mut R) -> Result<Frame>
-    where
-        R: AsyncRead + Unpin,
-    {
-        loop {
-            if let Some(frame) = self.try_parse()? {
-                return Ok(frame);
-            }
-            let mut tmp = [0u8; 8192];
-            match reader.read(&mut tmp).await {
-                Ok(0) => tokio::time::sleep(Duration::from_millis(5)).await,
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(e) => return Err(e).context("reading serial channel"),
-            }
-        }
-    }
-}
-
 async fn serve_serial(
-    mut reader: tokio::fs::File,
+    reader: tokio::fs::File,
     mut writer: tokio::fs::File,
     state: State,
     store_lock: StoreLock,
     args: Args,
 ) -> Result<()> {
-    let mut framer = Framer::new();
-
-    let frame = framer.next(&mut reader).await?;
-    if frame.kind != Kind::Hello {
-        bail!("expected hello");
-    }
-    let hello: Hello = frame.decode()?;
-    if hello.version != VERSION {
-        let err = Frame::encode(
-            frame.stream,
-            Kind::Err,
-            &ErrorBody::new(
-                "version_mismatch",
-                format!("{} != {VERSION}", hello.version),
-            ),
-        )?;
-        write_frame(&mut writer, &err).await?;
-        bail!("version mismatch");
-    }
-    let ack = Frame::encode(
-        frame.stream,
-        Kind::HelloAck,
-        &Hello {
-            version: VERSION,
-            role: Role::Supervisor,
-        },
-    )?;
-    write_frame(&mut writer, &ack).await?;
+    let mut reader = FrameReader::new(reader, ReadMode::Serial);
+    accept_handshake(&mut reader, &mut writer, Role::Supervisor).await?;
 
     let (tx, mut rx) = mpsc::channel::<Frame>(512);
     let _writer_task = tokio::spawn(async move {
@@ -262,28 +193,40 @@ async fn serve_serial(
         }
     });
 
+    let forwards: Forwards = Default::default();
+
     loop {
-        let frame = framer.next(&mut reader).await?;
-        if frame.kind != Kind::Req {
-            continue;
-        }
-        let request: Request = frame.decode()?;
-        let stream_id = frame.stream;
-        let tx = tx.clone();
-        let state = state.clone();
-        let store_lock = store_lock.clone();
-        let args = args.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_request(request, stream_id, &tx, state, store_lock, args).await {
-                if let Ok(frame) = Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("internal", format!("{e:#}")),
-                ) {
-                    let _ = tx.send(frame).await;
-                }
+        let frame = match reader.next().await? {
+            Some(frame) => frame,
+            None => return Ok(()),
+        };
+        match frame.kind {
+            Kind::Req => {
+                let request: Request = frame.decode()?;
+                let stream_id = frame.stream;
+                let tx = tx.clone();
+                let state = state.clone();
+                let store_lock = store_lock.clone();
+                let args = args.clone();
+                let forwards = forwards.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        handle_request(request, stream_id, &tx, state, store_lock, args, forwards)
+                            .await
+                    {
+                        if let Ok(frame) = Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("internal", format!("{e:#}")),
+                        ) {
+                            let _ = tx.send(frame).await;
+                        }
+                    }
+                });
             }
-        });
+            Kind::Data | Kind::Resize | Kind::Reset => forward_frame(&forwards, frame).await,
+            _ => {}
+        }
     }
 }
 
@@ -296,8 +239,9 @@ async fn serve_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    handshake(&mut reader, &mut writer).await?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader, ReadMode::Stream);
+    accept_handshake(&mut reader, &mut writer, Role::Supervisor).await?;
 
     let (tx, mut rx) = mpsc::channel::<Frame>(512);
     let writer_task = tokio::spawn(async move {
@@ -308,8 +252,10 @@ where
         }
     });
 
+    let forwards: Forwards = Default::default();
+
     loop {
-        let frame = match read_frame(&mut reader).await {
+        let frame = match reader.next().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
@@ -317,33 +263,40 @@ where
                 break;
             }
         };
-        if frame.kind != Kind::Req {
-            continue;
+        match frame.kind {
+            Kind::Req => {
+                let request: Request = match frame.decode() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("bad request: {e:#}");
+                        continue;
+                    }
+                };
+                let stream_id = frame.stream;
+                let tx = tx.clone();
+                let state = state.clone();
+                let store_lock = store_lock.clone();
+                let args = args.clone();
+                let forwards = forwards.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        handle_request(request, stream_id, &tx, state, store_lock, args, forwards)
+                            .await
+                    {
+                        let frame = Frame::encode(
+                            stream_id,
+                            Kind::Err,
+                            &ErrorBody::new("internal", format!("{e:#}")),
+                        );
+                        if let Ok(frame) = frame {
+                            let _ = tx.send(frame).await;
+                        }
+                    }
+                });
+            }
+            Kind::Data | Kind::Resize | Kind::Reset => forward_frame(&forwards, frame).await,
+            _ => {}
         }
-        let request: Request = match frame.decode() {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("bad request: {e:#}");
-                continue;
-            }
-        };
-        let stream_id = frame.stream;
-        let tx = tx.clone();
-        let state = state.clone();
-        let store_lock = store_lock.clone();
-        let args = args.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_request(request, stream_id, &tx, state, store_lock, args).await {
-                let frame = Frame::encode(
-                    stream_id,
-                    Kind::Err,
-                    &ErrorBody::new("internal", format!("{e:#}")),
-                );
-                if let Ok(frame) = frame {
-                    let _ = tx.send(frame).await;
-                }
-            }
-        });
     }
 
     // Wait briefly for in-flight handlers, then close the writer.
@@ -353,6 +306,16 @@ where
     Ok(())
 }
 
+async fn forward_frame(forwards: &Forwards, frame: Frame) {
+    let target = forwards.lock().await.get(&frame.stream).cloned();
+    if let Some(target) = target {
+        let out = Frame::new(target.stream, frame.kind, frame.payload.clone());
+        if let Err(e) = target.client.send_frame(out).await {
+            warn!("forwarding to the executor failed: {e:#}");
+        }
+    }
+}
+
 async fn handle_request(
     request: Request,
     stream_id: u32,
@@ -360,6 +323,7 @@ async fn handle_request(
     state: State,
     store_lock: StoreLock,
     args: Args,
+    forwards: Forwards,
 ) -> Result<()> {
     // Fs and Exec carry opaque payloads (including multi-megabyte writes), so
     // route them before the owning match instead of cloning the request.
@@ -370,7 +334,7 @@ async fn handle_request(
         };
         match client {
             Some(client) => {
-                if let Err(e) = proxy(tx, stream_id, &client, &request).await {
+                if let Err(e) = proxy(tx, stream_id, &client, &forwards, &request).await {
                     let frame = Frame::encode(
                         stream_id,
                         Kind::Err,
@@ -532,10 +496,28 @@ async fn proxy(
     tx: &mpsc::Sender<Frame>,
     host_stream: u32,
     client: &Client,
+    forwards: &Forwards,
     request: &Request,
 ) -> Result<()> {
     let mut exec = client.open_stream(request).await?;
+    forwards.lock().await.insert(
+        host_stream,
+        Forward {
+            client: client.clone(),
+            stream: exec.id,
+        },
+    );
 
+    let result = proxy_stream(tx, host_stream, &mut exec).await;
+    forwards.lock().await.remove(&host_stream);
+    result
+}
+
+async fn proxy_stream(
+    tx: &mpsc::Sender<Frame>,
+    host_stream: u32,
+    exec: &mut swing_channel::Stream,
+) -> Result<()> {
     loop {
         let frame = match exec.recv().await {
             Some(f) => f,
@@ -1069,67 +1051,4 @@ async fn promote(
         }
     }
     Ok(paths.to_vec())
-}
-
-async fn handshake<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let frame = read_frame(reader)
-        .await?
-        .context("connection closed during handshake")?;
-    if frame.kind != Kind::Hello {
-        bail!("expected hello");
-    }
-    let hello: Hello = frame.decode()?;
-    if hello.version != VERSION {
-        let err = Frame::encode(
-            frame.stream,
-            Kind::Err,
-            &ErrorBody::new(
-                "version_mismatch",
-                format!("{} != {VERSION}", hello.version),
-            ),
-        )?;
-        write_frame(writer, &err).await?;
-        bail!("version mismatch");
-    }
-    let ack = Frame::encode(
-        frame.stream,
-        Kind::HelloAck,
-        &Hello {
-            version: VERSION,
-            role: Role::Supervisor,
-        },
-    )?;
-    write_frame(writer, &ack).await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn framer_reassembles_partial_frames() {
-        let frame = Frame::encode(7, Kind::Req, &Request::ListContainers).unwrap();
-        let mut bytes = Vec::new();
-        swing_core::write_frame(&mut bytes, &frame).await.unwrap();
-
-        let mut framer = Framer::new();
-        let mut out = None;
-        for byte in bytes {
-            framer.buf.push(byte);
-            if let Some(parsed) = framer.try_parse().unwrap() {
-                out = Some(parsed);
-                break;
-            }
-        }
-        let parsed = out.expect("frame was not reassembled");
-        assert_eq!(parsed.stream, 7);
-        assert_eq!(parsed.kind, Kind::Req);
-        let request: Request = parsed.decode().unwrap();
-        assert!(matches!(request, Request::ListContainers));
-    }
 }

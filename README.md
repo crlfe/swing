@@ -9,20 +9,21 @@ companion: how to build, run, and test the current prototype.
 
 ## Status
 
-Prototype 1 complete: M4 hardening and red-team checks.
+Prototype 1 complete: M4 hardening and red-team checks. Prototype 2 is
+underway with an interactive PTY terminal.
 
 - Rust backend (`swing`), HTTP control plane with token auth, SSE events.
 - `swing-supervisor` and `swing-executor` speaking a framed protocol.
-- Container lifecycle, command execution with streamed output, and a
-  capability-based filesystem API.
+- Container lifecycle, command execution with streamed output, a
+  capability-based filesystem API, and interactive PTY sessions.
 - Swing-managed Nix store: bootstrap from the official Nix binary tarball,
   per-container session stores, and explicit promotion into the base store.
 - QEMU VM places booted from a Nix-built image, with no network interface and
   the control channel carried over virtio-serial.
 - Multiple containers per VM with separate workspaces, read-only host views,
   private network namespaces, and best-effort cgroup v2 limits.
-- Preact web UI: places, containers, command runner, file browser, store
-  bootstrap, promotion, image build, and VM boot.
+- Preact web UI: places, containers, command runner, xterm.js terminal, file
+  browser, store bootstrap, promotion, image build, and VM boot.
 
 The red-team suite checks host-secret isolation, capabilities, read-only
 mounts, path and symlink escapes, network isolation, cross-container access,

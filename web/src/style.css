@@ -92,6 +92,16 @@ input { min-width: 0; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; }
 .card h3 { margin: 0 0 0.5rem; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 
+.xterm-shell {
+  margin-top: 0.5rem;
+  height: 20rem;
+  background: #0b0d11;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem;
+  overflow: hidden;
+}
+
 .terminal {
   margin: 0.5rem 0 0;
   background: #0b0d11;

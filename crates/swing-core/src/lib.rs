@@ -3,7 +3,10 @@ pub mod protocol;
 pub mod types;
 
 pub use events::Event;
-pub use protocol::{read_frame, write_frame, Frame, Kind, CHUNK, MAX_FRAME, VERSION};
+pub use protocol::{
+    accept_handshake, read_frame, write_frame, Frame, FrameReader, Kind, ReadMode, CHUNK,
+    MAX_FRAME, VERSION,
+};
 pub use types::*;
 
 /// Standard paths for a Swing installation.

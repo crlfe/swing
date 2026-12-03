@@ -89,6 +89,12 @@ pub struct ContainerInfo {
     pub created_at_ms: u64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
@@ -96,6 +102,12 @@ pub struct ExecRequest {
     #[serde(default)]
     pub env: Vec<(String, String)>,
     pub timeout_ms: Option<u64>,
+    /// Run the command on a pseudo-terminal instead of separate pipes.
+    #[serde(default)]
+    pub pty: bool,
+    /// Initial terminal size when `pty` is set.
+    #[serde(default)]
+    pub size: Option<TerminalSize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

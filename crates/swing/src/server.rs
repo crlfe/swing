@@ -5,7 +5,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::{
     body::{Body, Bytes},
-    extract::{Path as UrlPath, Query, Request as HttpRequest, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path as UrlPath, Query, Request as HttpRequest, State,
+    },
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
@@ -15,12 +18,13 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use swing_channel::RequestError;
 use swing_core::{
-    ContainerInfo, ContainerSpec, DirEntry, Event, ExecRequest, FsOp, FsResult, Request,
-    Response as CoreResponse, StoreStatus, Tier,
+    ContainerInfo, ContainerSpec, DirEntry, ErrorBody, Event, ExecRequest, Frame, FsOp, FsResult,
+    Kind, Request, Response as CoreResponse, StoreStatus, StreamData, TerminalSize, Tier,
 };
 use tokio::sync::{broadcast, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
@@ -92,6 +96,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}", delete(destroy_container))
         .route("/api/containers/{id}/exec", post(exec))
+        .route("/api/containers/{id}/exec/ws", get(exec_ws))
         .route("/api/containers/{id}/fs", get(fs_list).delete(fs_remove))
         .route(
             "/api/containers/{id}/fs/content",
@@ -708,6 +713,195 @@ async fn promote(
             Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TermMessage {
+    Start {
+        argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    Reset,
+}
+
+async fn exec_ws(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let client = container_client(&state, &id).await?;
+    Ok(ws.on_upgrade(move |socket| exec_ws_session(socket, state, client, id)))
+}
+
+async fn exec_ws_session(socket: WebSocket, state: AppState, client: Client, container: String) {
+    let (mut sink, mut incoming) = socket.split();
+
+    let start = loop {
+        match incoming.next().await {
+            Some(Ok(Message::Text(text))) => {
+                match serde_json::from_str::<TermMessage>(text.as_str()) {
+                    Ok(TermMessage::Start {
+                        argv,
+                        cwd,
+                        env,
+                        rows,
+                        cols,
+                    }) => break (argv, cwd, env, rows, cols),
+                    Ok(_) => continue,
+                    Err(e) => {
+                        send_ws_error(&mut sink, format!("bad start message: {e}")).await;
+                        return;
+                    }
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            Some(Ok(_)) => continue,
+            Some(Err(_)) => return,
+        }
+    };
+
+    let (argv, cwd, env, rows, cols) = start;
+    if argv.is_empty() {
+        send_ws_error(&mut sink, "empty argv".into()).await;
+        return;
+    }
+
+    emit(
+        &state,
+        Event::Command {
+            container: container.clone(),
+            argv: argv.clone(),
+        },
+    )
+    .await;
+
+    let size = TerminalSize {
+        rows: rows.unwrap_or(24).max(1),
+        cols: cols.unwrap_or(80).max(1),
+    };
+    let exec = ExecRequest {
+        argv,
+        cwd,
+        env,
+        timeout_ms: Some(15 * 60 * 1000),
+        pty: true,
+        size: Some(size),
+    };
+
+    let mut stream = match client.open_stream(&Request::Exec { container, exec }).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            send_ws_error(&mut sink, format!("{e:#}")).await;
+            return;
+        }
+    };
+
+    let _ = sink
+        .send(Message::Text(
+            json!({ "type": "started" }).to_string().into(),
+        ))
+        .await;
+
+    loop {
+        tokio::select! {
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(Message::Binary(data))) => {
+                        let frame = Frame::encode(stream.id, Kind::Data, &StreamData::Stdin(data.to_vec()));
+                        if let Ok(frame) = frame {
+                            if stream.send_frame(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<TermMessage>(text.as_str()) {
+                            Ok(TermMessage::Resize { rows, cols }) => {
+                                let frame = Frame::encode(
+                                    stream.id,
+                                    Kind::Resize,
+                                    &TerminalSize { rows, cols },
+                                );
+                                if let Ok(frame) = frame {
+                                    if stream.send_frame(frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(TermMessage::Reset) => {
+                                let _ = stream.reset().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        let _ = stream.reset().await;
+                        break;
+                    }
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            frame = stream.recv() => {
+                match frame {
+                    Some(frame) if frame.kind == Kind::Data => {
+                        if let Ok(data) = frame.decode::<StreamData>() {
+                            let bytes = match data {
+                                StreamData::Stdout(bytes) | StreamData::Stderr(bytes) => bytes,
+                                StreamData::Stdin(_) => continue,
+                            };
+                            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(frame) if frame.kind == Kind::Resp => {
+                        if let Ok(CoreResponse::ExecExit { code }) = frame.decode() {
+                            let _ = sink
+                                .send(Message::Text(
+                                    json!({ "type": "exit", "code": code })
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                            break;
+                        }
+                    }
+                    Some(frame) if frame.kind == Kind::Err => {
+                        let e: ErrorBody = frame
+                            .decode()
+                            .unwrap_or_else(|_| ErrorBody::new("executor", "exec failed"));
+                        send_ws_error(&mut sink, format!("{}: {}", e.code, e.message)).await;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+async fn send_ws_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>, message: String) {
+    let _ = sink
+        .send(Message::Text(
+            json!({ "type": "error", "message": message })
+                .to_string()
+                .into(),
+        ))
+        .await;
 }
 
 async fn build_image(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {

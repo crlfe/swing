@@ -9,22 +9,25 @@ Put `@xterm/xterm` in the web app and connect it to `opencode --standalone`
 running inside a container, with a host-side proxy injecting the API key. The
 harness lives in the container, so its capabilities match the code it runs.
 
-### P2.0 — PTY and xterm (next)
+### P2.0 — PTY and xterm (implemented)
 
-- [ ] Add a shared `FrameReader` in `swing-core`: buffered partial frames plus
+- [x] Add a shared `FrameReader` in `swing-core`: buffered partial frames plus
       an explicit EOF-vs-retry-on-zero-read mode. Replace the supervisor's
       virtio-serial `Framer` with it.
-- [ ] Add a shared server-side handshake helper; use it from the executor, the
+- [x] Add a shared server-side handshake helper; use it from the executor, the
       supervisor stream loop, and the virtio-serial loop.
-- [ ] Extend `ExecRequest` with `pty` and an initial terminal size.
-- [ ] Executor: allocate a PTY, split stdin/stdout, handle `StreamData::Stdin`,
+- [x] Extend `ExecRequest` with `pty` and an initial terminal size.
+- [x] Executor: allocate a PTY, split stdin/stdout, handle `StreamData::Stdin`,
       terminal resize, and `Reset` (kill the command/PTY).
-- [ ] Supervisor: forward host → executor `Data` and `Reset` frames for active
+- [x] Supervisor: forward host → executor `Data` and `Reset` frames for active
       exec streams. Today only executor → host is forwarded.
-- [ ] Add a WebSocket exec endpoint and an xterm pane in the web app.
-- [ ] Test interactive `bash` and `top` in both the host tier and the VM tier.
-- [ ] Red-team check: container commands cannot see or inherit the control fd,
+- [x] Add a WebSocket exec endpoint and an xterm pane in the web app.
+- [x] Test interactive `bash` and `top` in both the host tier and the VM tier.
+- [x] Red-team check: container commands cannot see or inherit the control fd,
       and no control socket exists on disk.
+
+Remaining P2.0 follow-up: rebuild the guest image before booting an existing
+place; the image carries the matching supervisor and executor.
 
 ### P2.1/P2.2 — decisions before wiring the harness
 

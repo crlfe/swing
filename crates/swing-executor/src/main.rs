@@ -1,18 +1,22 @@
 mod exec;
 mod fs;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use swing_core::{
-    read_frame, write_frame, ErrorBody, Frame, Hello, Kind, Request, Response, Role, VERSION,
+    accept_handshake, write_frame, ErrorBody, Frame, FrameReader, Kind, ReadMode, Request,
+    Response, Role, StreamData, TerminalSize,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
 use fs::SafeRoot;
+
+type Inputs = Arc<Mutex<HashMap<u32, mpsc::Sender<exec::Input>>>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -48,8 +52,9 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    handshake(&mut reader, &mut writer).await?;
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = FrameReader::new(reader, ReadMode::Stream);
+    accept_handshake(&mut reader, &mut writer, Role::Executor).await?;
 
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
@@ -60,8 +65,10 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
         }
     });
 
+    let inputs: Inputs = Default::default();
+
     loop {
-        let frame = match read_frame(&mut reader).await {
+        let frame = match reader.next().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
@@ -81,8 +88,9 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
                 let stream_id = frame.stream;
                 let tx = tx.clone();
                 let root = root.clone();
+                let inputs = inputs.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_request(request, stream_id, &tx, &root).await {
+                    if let Err(e) = handle_request(request, stream_id, &tx, &root, &inputs).await {
                         if let Ok(frame) = Frame::encode(
                             stream_id,
                             Kind::Err,
@@ -93,8 +101,19 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
                     }
                 });
             }
-            Kind::Reset => { /* cancellation is handled in the exec/PTY layer later */ }
-            Kind::Data => { /* stdout only for now; stdin is the PTY layer */ }
+            Kind::Data => {
+                if let Ok(StreamData::Stdin(data)) = frame.decode::<StreamData>() {
+                    send_input(&inputs, frame.stream, exec::Input::Stdin(data)).await;
+                }
+            }
+            Kind::Resize => {
+                if let Ok(size) = frame.decode::<TerminalSize>() {
+                    send_input(&inputs, frame.stream, exec::Input::Resize(size)).await;
+                }
+            }
+            Kind::Reset => {
+                send_input(&inputs, frame.stream, exec::Input::Reset).await;
+            }
             _ => {}
         }
     }
@@ -104,11 +123,19 @@ async fn serve(stream: UnixStream, root: SafeRoot) -> Result<()> {
     Ok(())
 }
 
+async fn send_input(inputs: &Inputs, stream: u32, input: exec::Input) {
+    let tx = inputs.lock().await.get(&stream).cloned();
+    if let Some(tx) = tx {
+        let _ = tx.send(input).await;
+    }
+}
+
 async fn handle_request(
     request: Request,
     stream_id: u32,
     tx: &mpsc::Sender<Frame>,
     root: &SafeRoot,
+    inputs: &Inputs,
 ) -> Result<()> {
     match request {
         Request::Fs { op, .. } => {
@@ -125,7 +152,11 @@ async fn handle_request(
                 .map_err(|_| anyhow::anyhow!("control channel closed"))?;
         }
         Request::Exec { exec, .. } => {
-            exec::run(exec, root, tx.clone(), stream_id).await?;
+            let (input_tx, input_rx) = mpsc::channel(32);
+            inputs.lock().await.insert(stream_id, input_tx);
+            let result = exec::run(exec, root, tx.clone(), stream_id, input_rx).await;
+            inputs.lock().await.remove(&stream_id);
+            result?;
         }
         other => {
             let msg = format!("executor cannot handle {other:?}");
@@ -135,41 +166,5 @@ async fn handle_request(
                 .map_err(|_| anyhow::anyhow!("control channel closed"))?;
         }
     }
-    Ok(())
-}
-
-async fn handshake<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let frame = read_frame(reader)
-        .await?
-        .context("control channel closed during handshake")?;
-    if frame.kind != Kind::Hello {
-        bail!("expected hello, got {:?}", frame.kind);
-    }
-    let hello: Hello = frame.decode()?;
-    if hello.version != VERSION {
-        let err = Frame::encode(
-            frame.stream,
-            Kind::Err,
-            &ErrorBody::new(
-                "version_mismatch",
-                format!("client version {} != {}", hello.version, VERSION),
-            ),
-        )?;
-        write_frame(writer, &err).await?;
-        bail!("version mismatch");
-    }
-    let ack = Frame::encode(
-        frame.stream,
-        Kind::HelloAck,
-        &Hello {
-            version: VERSION,
-            role: Role::Executor,
-        },
-    )?;
-    write_frame(writer, &ack).await?;
     Ok(())
 }

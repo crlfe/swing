@@ -3,6 +3,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::types::{ErrorBody, Hello, Role};
+
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const CHUNK: usize = 256 * 1024;
@@ -22,6 +24,7 @@ pub enum Kind {
     Data = 6,
     Reset = 7,
     WindowUpdate = 8,
+    Resize = 9,
 }
 
 impl Kind {
@@ -35,6 +38,7 @@ impl Kind {
             6 => Kind::Data,
             7 => Kind::Reset,
             8 => Kind::WindowUpdate,
+            9 => Kind::Resize,
             other => bail!("unknown frame kind {other}"),
         })
     }
@@ -112,6 +116,121 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
     }))
 }
 
+/// How a transport signals "no data yet".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode {
+    /// A zero-length read is end of stream (sockets, pipes, inherited fds).
+    Stream,
+    /// A zero-length read means the peer has not written yet. virtio-serial
+    /// behaves this way; it does not close the channel.
+    Serial,
+}
+
+/// Buffered frame reader. Unlike `read_frame`, it can over-read into an
+/// internal buffer without losing bytes between calls.
+pub struct FrameReader<R> {
+    reader: R,
+    buf: BytesMut,
+    mode: ReadMode,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(reader: R, mode: ReadMode) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::new(),
+            mode,
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    fn try_parse(&mut self) -> Result<Option<Frame>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
+        if len < 6 {
+            bail!("invalid frame length {len}");
+        }
+        if len > MAX_FRAME {
+            bail!("frame length {len} exceeds maximum {MAX_FRAME}");
+        }
+        let total = 4 + len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let mut raw = self.buf.split_to(total);
+        let payload = raw.split_off(HEADER_LEN).freeze();
+        let stream = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+        let kind = Kind::from_u16(u16::from_be_bytes(raw[8..10].try_into().unwrap()))?;
+        Ok(Some(Frame::new(stream, kind, payload)))
+    }
+
+    pub async fn next(&mut self) -> Result<Option<Frame>> {
+        loop {
+            if let Some(frame) = self.try_parse()? {
+                return Ok(Some(frame));
+            }
+            let mut tmp = [0u8; 8192];
+            match self.reader.read(&mut tmp).await {
+                Ok(0) if self.mode == ReadMode::Serial => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Ok(None),
+                Err(e) => return Err(e).context("reading frame"),
+            }
+        }
+    }
+}
+
+/// Server-side handshake shared by the executor, the supervisor's stream
+/// transport, and the supervisor's virtio-serial transport.
+pub async fn accept_handshake<R, W>(
+    reader: &mut FrameReader<R>,
+    writer: &mut W,
+    role: Role,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let frame = reader
+        .next()
+        .await?
+        .context("connection closed during handshake")?;
+    if frame.kind != Kind::Hello {
+        bail!("expected hello, got {:?}", frame.kind);
+    }
+    let hello: Hello = frame.decode()?;
+    if hello.version != VERSION {
+        let err = Frame::encode(
+            frame.stream,
+            Kind::Err,
+            &ErrorBody::new(
+                "version_mismatch",
+                format!("client version {} != {VERSION}", hello.version),
+            ),
+        )?;
+        write_frame(writer, &err).await?;
+        bail!("version mismatch");
+    }
+    let ack = Frame::encode(
+        frame.stream,
+        Kind::HelloAck,
+        &Hello {
+            version: VERSION,
+            role,
+        },
+    )?;
+    write_frame(writer, &ack).await?;
+    Ok(())
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> Result<()> {
     let payload_len = frame.payload.len();
     let total = payload_len + 6;
@@ -168,5 +287,59 @@ mod tests {
         buf.extend_from_slice(&(Kind::Req as u16).to_be_bytes());
         let mut cursor = std::io::Cursor::new(buf);
         assert!(read_frame(&mut cursor).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn frame_reader_reassembles_partial_frames() {
+        let frame = Frame::encode(7, Kind::Req, &crate::types::Request::ListContainers).unwrap();
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &frame).await.unwrap();
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            for chunk in bytes.chunks(3) {
+                writer.write_all(chunk).await.unwrap();
+            }
+        });
+        let mut reader = FrameReader::new(reader, ReadMode::Stream);
+        let got = reader.next().await.unwrap().unwrap();
+        assert_eq!(got.stream, 7);
+        assert_eq!(got.kind, Kind::Req);
+        assert!(reader.next().await.unwrap().is_none());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serial_reader_retries_zero_reads() {
+        struct ZeroThenData {
+            zeros: usize,
+            inner: std::io::Cursor<Vec<u8>>,
+        }
+
+        impl AsyncRead for ZeroThenData {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.zeros > 0 {
+                    self.zeros -= 1;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        let frame = Frame::encode(3, Kind::Req, &crate::types::Request::ListContainers).unwrap();
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &frame).await.unwrap();
+        let reader = ZeroThenData {
+            zeros: 2,
+            inner: std::io::Cursor::new(bytes),
+        };
+        let mut reader = FrameReader::new(reader, ReadMode::Serial);
+        let got = reader.next().await.unwrap().unwrap();
+        assert_eq!(got.stream, 3);
+        assert_eq!(got.kind, Kind::Req);
     }
 }

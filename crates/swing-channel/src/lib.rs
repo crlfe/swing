@@ -156,6 +156,15 @@ impl Client {
         }
     }
 
+    /// Send a frame on the shared connection. The frame's stream id selects
+    /// the destination logical stream.
+    pub async fn send_frame(&self, frame: Frame) -> Result<()> {
+        self.tx
+            .send(frame)
+            .await
+            .map_err(|_| anyhow!("control channel closed"))
+    }
+
     fn next_stream(&self) -> u32 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
