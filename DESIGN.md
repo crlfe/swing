@@ -180,7 +180,8 @@ cgroup.
   `Creating → Running → Exited { code } → Destroyed`.
 - Spawns executors via bwrap (see 5.5) and routes `Fs`/`Exec` streams to them.
 - Enforces per-container cgroup v2 limits: `pids.max`, `memory.max`,
-  `cpu.max`, and an I/O weight.
+  `cpu.max`, and an I/O weight. Limits are best-effort: the unprivileged host
+  tier usually cannot create cgroups, while the root guest tier can.
 - Owns container teardown: kill cgroup, unmount overlay, remove runtime dirs.
 - `--die-with-parent` on every bwrap invocation; the supervisor itself exits if
   its channel closes.

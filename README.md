@@ -9,7 +9,7 @@ companion: how to build, run, and test the current prototype.
 
 ## Status
 
-Prototype 1, milestone M2: VM places.
+Prototype 1, milestone M3: multiple isolated containers per VM.
 
 - Rust backend (`swing`), HTTP control plane with token auth, SSE events.
 - `swing-supervisor` and `swing-executor` speaking a framed protocol.
@@ -19,11 +19,12 @@ Prototype 1, milestone M2: VM places.
   per-container session stores, and explicit promotion into the base store.
 - QEMU VM places booted from a Nix-built image, with no network interface and
   the control channel carried over virtio-serial.
+- Multiple containers per VM with separate workspaces, read-only host views,
+  private network namespaces, and best-effort cgroup v2 limits.
 - Preact web UI: places, containers, command runner, file browser, store
   bootstrap, promotion, image build, and VM boot.
 
-Not yet: multiple containers per VM with per-container limits (M3), hardening
-(M4).
+Not yet: hardening and red-team validation (M4).
 
 ## Requirements
 
@@ -128,6 +129,7 @@ cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m2-smoke.sh  # boot a VM and use it
+SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m3-smoke.sh  # two containers, isolation
 ```
 
 `smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
@@ -150,6 +152,14 @@ Frames are `[len u32][stream u32][type u16][payload]`, big-endian, maximum
 4 MiB, with `postcard`-encoded payloads. The same framing is used over Unix
 sockets today and over virtio-serial in the VM tier later. See
 [DESIGN.md](DESIGN.md) §5.3.
+
+## Isolation inside a VM
+
+Each container gets its own workspace bind, its own PID/network/IPC/UTS/mount
+namespaces, and a read-only view of the host toolchain. Containers cannot see
+one another's workspaces, and the VM has no NIC. The supervisor applies cgroup
+v2 limits (`memory.max`, `pids.max`, `cpu.max`) when it can create a cgroup;
+the host tier usually cannot, the root guest tier can.
 
 ## Security notes
 
