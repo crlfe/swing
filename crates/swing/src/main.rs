@@ -91,7 +91,6 @@ async fn main() -> Result<()> {
 
     let runtime_dir = paths::runtime_dir();
     let _lock = InstanceLock::acquire(&runtime_dir)?;
-    let socket = runtime_dir.join("supervisor.sock");
 
     let supervisor_bin = std::env::var("SWING_SUPERVISOR_BIN")
         .map(PathBuf::from)
@@ -102,16 +101,15 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("swing-supervisor"))
         });
 
+    let (client_stream, child_stream) =
+        tokio::net::UnixStream::pair().context("creating the supervisor channel")?;
     let mut supervisor =
-        server::start_supervisor(&supervisor_bin, &socket, &data_dir, args.unsafe_direct).await?;
-    if let Err(e) = server::wait_for_socket(&socket, 200).await {
-        let _ = supervisor.kill().await;
-        return Err(e);
-    }
+        server::start_supervisor(&supervisor_bin, child_stream, &data_dir, args.unsafe_direct)
+            .await?;
 
     let token = server::random_token();
     let (events, _rx) = server::new_event_channel();
-    let client = Client::connect(&socket)
+    let client = Client::connect_stream(client_stream)
         .await
         .context("connecting to the host supervisor")?;
     let host = Place {

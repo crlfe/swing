@@ -18,6 +18,9 @@ use tracing::{error, info, warn};
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
+    /// Control channel passed as an inherited file descriptor.
+    #[arg(long, conflicts_with_all = ["socket", "serial"])]
+    control_fd: Option<i32>,
     #[arg(long, conflicts_with = "serial")]
     socket: Option<PathBuf>,
     /// Serve the protocol on a character device (virtio-serial) instead of a
@@ -64,6 +67,19 @@ async fn main() -> Result<()> {
     let state: State = Arc::new(Mutex::new(HashMap::new()));
     let store_lock: StoreLock = Arc::new(Mutex::new(()));
 
+    if let Some(fd) = args.control_fd {
+        use std::os::unix::io::FromRawFd;
+        let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        std_stream
+            .set_nonblocking(true)
+            .context("setting the control fd nonblocking")?;
+        let stream = tokio::net::UnixStream::from_std(std_stream)
+            .context("adopting the inherited control fd")?;
+        info!(fd, "supervisor serving inherited control socket");
+        serve_connection(stream, state, store_lock, args).await?;
+        return Ok(());
+    }
+
     if let Some(serial) = &args.serial {
         info!(path = %serial.display(), "supervisor serving virtio-serial");
         run_serial(serial.clone(), state, store_lock, args).await;
@@ -73,7 +89,7 @@ async fn main() -> Result<()> {
     let socket = args
         .socket
         .clone()
-        .context("--socket or --serial is required")?;
+        .context("--control-fd, --socket, or --serial is required")?;
     if let Some(parent) = socket.parent() {
         std::fs::create_dir_all(parent).ok();
     }

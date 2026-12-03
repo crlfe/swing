@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use axum::{
     body::{Body, Bytes},
     extract::{Path as UrlPath, Query, Request as HttpRequest, State},
@@ -724,16 +724,16 @@ pub fn new_event_channel() -> (broadcast::Sender<Event>, broadcast::Receiver<Eve
 
 pub async fn start_supervisor(
     supervisor_bin: &Path,
-    socket: &Path,
+    child_stream: tokio::net::UnixStream,
     data_dir: &Path,
     unsafe_direct: bool,
 ) -> Result<tokio::process::Child> {
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
+    use std::os::unix::io::AsRawFd;
+
+    let child_fd = child_stream.as_raw_fd();
     let mut cmd = tokio::process::Command::new(supervisor_bin);
-    cmd.arg("--socket")
-        .arg(socket)
+    cmd.arg("--control-fd")
+        .arg("3")
         .arg("--executor")
         .arg(
             supervisor_bin
@@ -747,21 +747,29 @@ pub async fn start_supervisor(
     if unsafe_direct {
         cmd.arg("--unsafe-direct");
     }
+
+    // Pass the control channel as fd 3. dup2 clears CLOEXEC; if it is already
+    // fd 3, clear CLOEXEC in place.
+    unsafe {
+        cmd.pre_exec(move || {
+            let rc = if child_fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(child_fd, 3)
+            };
+            if rc == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     let child = cmd
         .spawn()
         .with_context(|| format!("starting {}", supervisor_bin.display()))?;
-    info!(socket = %socket.display(), "started supervisor");
+    drop(child_stream);
+    info!("started supervisor with an inherited control socket");
     Ok(child)
-}
-
-pub async fn wait_for_socket(socket: &Path, attempts: u32) -> Result<()> {
-    for _ in 0..attempts {
-        if socket.exists() && tokio::net::UnixStream::connect(socket).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    bail!("supervisor did not become ready at {}", socket.display())
 }
 
 pub fn ensure_dirs(data_dir: &Path) -> Result<()> {

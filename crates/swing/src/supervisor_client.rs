@@ -25,9 +25,14 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(socket: &Path) -> Result<Self> {
-        let mut stream = UnixStream::connect(socket)
+        let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to supervisor at {}", socket.display()))?;
+        Self::connect_stream(stream).await
+    }
+
+    /// Adopt an already-connected stream (for an inherited fd or chardev).
+    pub async fn connect_stream(mut stream: UnixStream) -> Result<Self> {
         handshake(&mut stream).await?;
         Ok(Self::from_stream(stream))
     }
