@@ -35,20 +35,4 @@ pub mod paths {
         }
         std::env::temp_dir().join(format!("swing-{}", std::process::id()))
     }
-
-    pub fn store_dir() -> PathBuf {
-        data_dir().join("nix")
-    }
-
-    pub fn workspaces_dir() -> PathBuf {
-        data_dir().join("workspaces")
-    }
-
-    pub fn images_dir() -> PathBuf {
-        data_dir().join("images")
-    }
-
-    pub fn log_dir() -> PathBuf {
-        data_dir().join("log")
-    }
 }

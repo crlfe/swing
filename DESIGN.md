@@ -183,11 +183,13 @@ Stream types:
 | `Store` | supervisor → swing | Promotion requests and results |
 | `Event` | supervisor → swing | Container/place state changes |
 
-Flow control: each stream starts with a 1 MiB credit window; the receiver
-returns `WindowUpdate` after consuming frames. A sender that exhausts credit
-blocks. Cancellation is a `Reset` frame usable on any stream. Exec timeouts are
-supervisor-enforced: `SIGTERM`, 2s grace, then `SIGKILL` to the container's
-cgroup.
+Flow control is in-process backpressure: bounded per-stream queues block the
+producer instead of dropping frames. `CREDIT_WINDOW`/`WindowUpdate` are reserved
+for a future transport that needs wire-level credit but are not used today.
+`Reset` is reserved for stream cancellation; the current executor accepts it but
+cancellation becomes observable with the PTY/session work. Exec timeouts are
+executor-enforced: when `timeout_ms` expires, the executor kills the command it
+started.
 
 ### 5.4 Supervisor
 
@@ -297,7 +299,7 @@ client uses `NIX_REMOTE=daemon`.
 - There is no per-container store and no promotion in the guest; the guest
   store is ephemeral with the VM.
 
-### 6.3 Bootstrap### 6.3 Bootstrap
+### 6.3 Bootstrap
 
 `swing bootstrap`:
 
@@ -418,7 +420,7 @@ http://127.0.0.1:<port>/?token=<base64url>
 | `GET` | `/api/events` | SSE stream of events |
 | `POST` | `/api/bootstrap` | Bootstrap the store |
 | `POST` | `/api/images` | Build the VM image |
-| `POST` | `/api/promote` | Promote paths from a container |
+| `POST` | `/api/containers/:id/promote` | Promote paths from a container |
 
 ### 8.3 Events
 
@@ -504,7 +506,7 @@ store path validation; event folding.
   promote.
 - Filesystem round-trip and path-escape attempts.
 - Network isolation: a container without `--share-net` cannot reach the host.
-- Exec timeout kills the whole cgroup.
+- Exec timeout terminates the running command.
 - Killing `swing` leaves no bwrap or overlay processes.
 
 **Integration, QEMU.**
@@ -544,20 +546,5 @@ The README mirrors this section and adds the exact install commands.
 
 ## 15. Roadmap
 
-**Prototype 2 — agent harness.** Put `@xterm/xterm` in the web app and connect
-it to `opencode --standalone` running inside a container, with a host-side
-proxy injecting the API key. The harness lives in the container, so its
-capabilities match the code it runs. User interaction is an event stream with
-supervisor-enforced approvals; the model proxy owns credentials, budgets, and
-transcripts. Remaining design work: approval RPC shape and how changes are
-surfaced to the user.
-
-**v1.** Promotion gates (build → test → human approval → signed); tier policy
-enforcement; SSH places; macOS/Windows container tier via their native Linux
-guest APIs; egress filtering; developing Swing inside a Swing VM; SQLite and
-persistence; release packaging, signing, and updates; workspace modes.
-
-**post-v1.** Multi-agent topologies; GPU inference as a first-class
-container-tier workload; CI/fleet integration; attestation and provenance for
-promoted paths; warm pools and suspend/resume; alternative hypervisors if QEMU's
-attack surface becomes the constraint.
+Prototype 2, v1, post-v1, and pending code cleanups are tracked in
+[TODO.md](TODO.md).

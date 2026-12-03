@@ -1269,14 +1269,12 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
- "libc",
  "rand",
  "serde",
  "serde_json",
  "swing-channel",
  "swing-core",
  "tokio",
- "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -1288,6 +1286,7 @@ name = "swing-channel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "swing-core",
  "tokio",
@@ -1309,9 +1308,7 @@ name = "swing-executor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "libc",
- "serde",
  "swing-core",
  "tempfile",
  "thiserror",
@@ -1337,9 +1334,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "libc",
- "postcard",
- "serde",
  "swing-channel",
  "swing-core",
  "swing-store",
@@ -1520,7 +1514,6 @@ dependencies = [
  "tokio-util",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]

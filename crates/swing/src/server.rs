@@ -17,6 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use swing_channel::RequestError;
 use swing_core::{
     ContainerInfo, ContainerSpec, DirEntry, Event, ExecRequest, FsOp, FsResult, Request,
     Response as CoreResponse, StoreStatus, Tier,
@@ -59,6 +60,12 @@ impl ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl From<RequestError> for ApiError {
+    fn from(e: RequestError) -> Self {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
 }
 
@@ -419,16 +426,13 @@ async fn destroy_container(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn fs_error(e: anyhow::Error) -> ApiError {
-    let msg = format!("{e:#}");
-    let status = if msg.contains("not_found") {
-        StatusCode::NOT_FOUND
-    } else if msg.contains("escape") || msg.contains("not_permitted") {
-        StatusCode::FORBIDDEN
-    } else {
-        StatusCode::BAD_REQUEST
+fn fs_error(e: RequestError) -> ApiError {
+    let status = match e.code() {
+        Some("not_found") => StatusCode::NOT_FOUND,
+        Some("escape") | Some("not_permitted") => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
     };
-    ApiError::new(status, msg)
+    ApiError::new(status, e.to_string())
 }
 
 async fn fs_call(state: &AppState, container: &str, op: FsOp) -> Result<FsResult, ApiError> {
@@ -442,13 +446,12 @@ async fn fs_call(state: &AppState, container: &str, op: FsOp) -> Result<FsResult
     {
         Ok(resp) => resp,
         Err(e) => {
-            let message = format!("{e:#}");
-            if message.contains("escape") || message.contains("not_permitted") {
+            if matches!(e.code(), Some("escape") | Some("not_permitted")) {
                 emit(
                     state,
                     Event::FsDenied {
                         container: container.to_string(),
-                        reason: message.clone(),
+                        reason: e.to_string(),
                     },
                 )
                 .await;
@@ -721,8 +724,8 @@ async fn build_image(State(state): State<AppState>) -> Result<Json<serde_json::V
     Ok(Json(json!({ "image": image })))
 }
 
-pub fn new_event_channel() -> (broadcast::Sender<Event>, broadcast::Receiver<Event>) {
-    broadcast::channel(1024)
+pub fn new_event_channel() -> broadcast::Sender<Event> {
+    broadcast::channel(1024).0
 }
 
 pub async fn start_supervisor(
@@ -751,21 +754,7 @@ pub async fn start_supervisor(
         cmd.arg("--unsafe-direct");
     }
 
-    // Pass the control channel as fd 3. dup2 clears CLOEXEC; if it is already
-    // fd 3, clear CLOEXEC in place.
-    unsafe {
-        cmd.pre_exec(move || {
-            let rc = if child_fd == 3 {
-                libc::fcntl(3, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(child_fd, 3)
-            };
-            if rc == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    swing_channel::fd::pass_as_3(&mut cmd, child_fd);
 
     let child = cmd
         .spawn()
@@ -802,10 +791,4 @@ pub fn random_token() -> String {
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn assert<T: Send + Sync>() {}
-    assert::<AppState>();
 }

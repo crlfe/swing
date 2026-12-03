@@ -32,7 +32,7 @@ mount denial, and audit logging.
 
 - Linux with user namespaces enabled and a working `bubblewrap` (>= 0.8).
 - Kernel >= 5.11 for unprivileged overlayfs; 6.1+ recommended.
-- `/dev/kvm` for the future QEMU test group.
+- `/dev/kvm` for the QEMU-backed VM tier and its tests.
 - Rust (stable) and Node + pnpm for the web app.
 
 Some distributions restrict unprivileged user namespaces (AppArmor on Ubuntu
@@ -98,8 +98,8 @@ Host-tier containers run single-user Nix with `sandbox = true` and
 sandbox works inside bwrap even though bwrap has dropped all capabilities. The
 build sees the store and a private `/tmp`, not the container's workspace, the
 host filesystem, or the network. This requires unprivileged user namespaces on
-the host. Image builds opt out (`SWING_NO_SANDBOX=1`) because they need devices
-and an inner VM.
+the host. Image builds use the same sandbox; `SWING_NO_SANDBOX=1` remains
+available for exceptional host-tier builds that need extra devices.
 
 The host-tier session store is a hardlink farm. Store paths are immutable, so
 this is safe; the tradeoff is O(paths) work per container start. The session

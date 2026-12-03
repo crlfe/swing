@@ -361,7 +361,40 @@ async fn handle_request(
     store_lock: StoreLock,
     args: Args,
 ) -> Result<()> {
-    let forward = request.clone();
+    // Fs and Exec carry opaque payloads (including multi-megabyte writes), so
+    // route them before the owning match instead of cloning the request.
+    if let Request::Fs { container, .. } | Request::Exec { container, .. } = &request {
+        let client = {
+            let guard = state.lock().await;
+            guard.get(container).map(|c| c.client.clone())
+        };
+        match client {
+            Some(client) => {
+                if let Err(e) = proxy(tx, stream_id, &client, &request).await {
+                    let frame = Frame::encode(
+                        stream_id,
+                        Kind::Err,
+                        &ErrorBody::new("executor", format!("{e:#}")),
+                    )?;
+                    // The host may already be gone; the error is advisory.
+                    let _ = send(tx, frame).await;
+                }
+            }
+            None => {
+                send(
+                    tx,
+                    Frame::encode(
+                        stream_id,
+                        Kind::Err,
+                        &ErrorBody::new("not_found", "no such container"),
+                    )?,
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
     match request {
         Request::ListContainers => {
             let guard = state.lock().await;
@@ -415,36 +448,6 @@ async fn handle_request(
                     )?,
                 )
                 .await?;
-            }
-        }
-        Request::Fs { container, .. } | Request::Exec { container, .. } => {
-            let client = {
-                let guard = state.lock().await;
-                guard.get(&container).map(|c| c.client.clone())
-            };
-            match client {
-                Some(client) => {
-                    if let Err(e) = proxy(tx, stream_id, &client, forward).await {
-                        let frame = Frame::encode(
-                            stream_id,
-                            Kind::Err,
-                            &ErrorBody::new("executor", format!("{e:#}")),
-                        )?;
-                        // The host may already be gone; the error is advisory.
-                        let _ = send(tx, frame).await;
-                    }
-                }
-                None => {
-                    send(
-                        tx,
-                        Frame::encode(
-                            stream_id,
-                            Kind::Err,
-                            &ErrorBody::new("not_found", "no such container"),
-                        )?,
-                    )
-                    .await?
-                }
             }
         }
         Request::Bootstrap => {
@@ -512,6 +515,8 @@ async fn handle_request(
                 }
             }
         }
+        // Handled before the owning match so payloads are not cloned.
+        Request::Fs { .. } | Request::Exec { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -527,9 +532,9 @@ async fn proxy(
     tx: &mpsc::Sender<Frame>,
     host_stream: u32,
     client: &Client,
-    request: Request,
+    request: &Request,
 ) -> Result<()> {
-    let mut exec = client.open_stream(&request).await?;
+    let mut exec = client.open_stream(request).await?;
 
     loop {
         let frame = match exec.recv().await {
@@ -772,22 +777,6 @@ fn remove_cgroup(id: &str) {
     }
 }
 
-fn pass_fd_as_3(cmd: &mut Command, fd: i32) {
-    unsafe {
-        cmd.pre_exec(move || {
-            let rc = if fd == 3 {
-                libc::fcntl(3, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(fd, 3)
-            };
-            if rc == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
 fn spawn_direct(
     executor: &Path,
     workspace: &Path,
@@ -801,7 +790,7 @@ fn spawn_direct(
     if let Some(bin) = &store.nix_bin {
         cmd.env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", bin));
     }
-    pass_fd_as_3(&mut cmd, control.as_raw_fd());
+    swing_channel::fd::pass_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd
         .spawn()
         .with_context(|| format!("starting executor {}", executor.display()))?;
@@ -956,7 +945,7 @@ fn spawn_bwrap(
         cmd.uid(1000).gid(1000);
     }
 
-    pass_fd_as_3(&mut cmd, control.as_raw_fd());
+    swing_channel::fd::pass_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd.kill_on_drop(true).spawn().context("starting bwrap")?;
     drop(control);
     Ok(child)
@@ -1001,13 +990,13 @@ async fn bootstrap(base: &Layout, cache: &Path, store_lock: &StoreLock) -> Resul
         return Ok(store_status(base));
     }
     base.ensure()?;
-    let artifacts = swing_store::download_and_extract(base, cache, false).await?;
+    let reginfo = swing_store::download_and_extract(base, cache, false).await?;
     info!("registering the Nix store database");
     let nix_store = base
         .nix_store()
         .context("nix-store missing after extraction")?;
     let nix_store_c = base.container_path(&nix_store)?;
-    let reginfo = tokio::fs::read(&artifacts.reginfo).await?;
+    let reginfo = tokio::fs::read(&reginfo).await?;
     let mut cmd = helper(base);
     cmd.arg("--").arg(&nix_store_c).arg("--load-db");
     swing_store::run_capture(cmd, Some(reginfo)).await?;
@@ -1021,7 +1010,7 @@ fn store_status(base: &Layout) -> StoreStatus {
     StoreStatus {
         bootstrapped: base.is_bootstrapped(),
         store_paths: base.count_paths(),
-        nix_version: None,
+        nix_version: base.nix().map(|_| swing_store::NIX_VERSION.to_string()),
     }
 }
 

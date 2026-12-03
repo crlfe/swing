@@ -116,7 +116,7 @@ export function App() {
           <h1>Swing</h1>
           <p class="muted">Hermetic development environments</p>
         </div>
-        <div class="muted">prototype 1 · M2</div>
+        <div class="muted">prototype 1 · M4</div>
       </header>
 
       {error && <div class="error">{error}</div>}

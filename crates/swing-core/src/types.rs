@@ -77,20 +77,6 @@ fn default_network() -> Network {
     Network::None
 }
 
-impl ContainerSpec {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            tier: Tier::Container,
-            network: Network::None,
-            workspace: None,
-            rootfs: None,
-            env: Vec::new(),
-            limits: Limits::default(),
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ContainerInfo {
     pub id: String,

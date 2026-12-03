@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
             .await?;
 
     let token = server::random_token();
-    let (events, _rx) = server::new_event_channel();
+    let events = server::new_event_channel();
     let client = Client::connect_stream(client_stream)
         .await
         .context("connecting to the host supervisor")?;

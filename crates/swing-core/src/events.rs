@@ -57,24 +57,3 @@ pub enum Event {
         reason: String,
     },
 }
-
-impl Event {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Event::ServerStarted { .. } => "server_started",
-            Event::BootstrapStarted => "bootstrap_started",
-            Event::BootstrapFinished { .. } => "bootstrap_finished",
-            Event::PlaceCreated { .. } => "place_created",
-            Event::PlaceExited { .. } => "place_exited",
-            Event::ContainerCreated { .. } => "container_created",
-            Event::ContainerState { .. } => "container_state",
-            Event::ContainerExited { .. } => "container_exited",
-            Event::Command { .. } => "command",
-            Event::FsDenied { .. } => "fs_denied",
-            Event::StoreWrite { .. } => "store_write",
-            Event::PromotionRequested { .. } => "promotion_requested",
-            Event::PromotionAccepted { .. } => "promotion_accepted",
-            Event::PromotionRejected { .. } => "promotion_rejected",
-        }
-    }
-}

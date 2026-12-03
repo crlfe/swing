@@ -1,0 +1,76 @@
+# Swing TODO
+
+Next work, pending cleanups, and longer-term direction. Design details live in
+[DESIGN.md](DESIGN.md); completed milestones live in DESIGN.md §11.
+
+## Prototype 2 — agent harness
+
+Put `@xterm/xterm` in the web app and connect it to `opencode --standalone`
+running inside a container, with a host-side proxy injecting the API key. The
+harness lives in the container, so its capabilities match the code it runs.
+
+### P2.0 — PTY and xterm (next)
+
+- [ ] Add a shared `FrameReader` in `swing-core`: buffered partial frames plus
+      an explicit EOF-vs-retry-on-zero-read mode. Replace the supervisor's
+      virtio-serial `Framer` with it.
+- [ ] Add a shared server-side handshake helper; use it from the executor, the
+      supervisor stream loop, and the virtio-serial loop.
+- [ ] Extend `ExecRequest` with `pty` and an initial terminal size.
+- [ ] Executor: allocate a PTY, split stdin/stdout, handle `StreamData::Stdin`,
+      terminal resize, and `Reset` (kill the command/PTY).
+- [ ] Supervisor: forward host → executor `Data` and `Reset` frames for active
+      exec streams. Today only executor → host is forwarded.
+- [ ] Add a WebSocket exec endpoint and an xterm pane in the web app.
+- [ ] Test interactive `bash` and `top` in both the host tier and the VM tier.
+- [ ] Red-team check: container commands cannot see or inherit the control fd,
+      and no control socket exists on disk.
+
+### P2.1/P2.2 — decisions before wiring the harness
+
+- Harness pinning: which opencode version/flake output is allowed, and how it is
+  promoted into the session store.
+- Model-proxy transport: HTTP endpoint shape, streaming, retries, and how the
+  API key is injected without exposing it to the container.
+- Approval model: RPC shape, which actions require approval, and how diffs and
+  commands are surfaced to the user.
+- Workspace mode: live share versus copy-and-diff for adversarial agents.
+- Transcript and budget ownership: what the proxy records, where it lives, and
+  what the harness can see.
+
+## Pending cleanups
+
+Deferred from the codebase review; none block P2.0.
+
+- [ ] Collapse the duplicated request dispatch loops (executor, supervisor
+      stream, supervisor serial) into one generic serve loop. Do this after the
+      PTY/stdin stream semantics exist so the shared shape is informed by them.
+- [ ] Extract the smoke-test boilerplate into `scripts/lib.sh`; do it after P2
+      adds another script that can shape the shared interface.
+- [ ] Remove `ContainerSpec.tier`. The place tier is authoritative and the
+      server overwrites the client-supplied value; `ContainerInfo.tier` stays.
+- [ ] Add a `Layout::for_place` helper returning `HostSession | GuestStore` to
+      make the store-selection logic explicit and avoid repeated bootstrap
+      scans.
+- [ ] Add an `expect_response` helper in the HTTP layer to collapse repeated
+      "unexpected response" matches.
+- [ ] Decide whether `Event::StoreWrite`, `Event::ContainerState`, and
+      `Event::ContainerExited` are still planned; emit them or delete them.
+- [ ] Decide whether wire-level credit flow control is needed. If not, remove
+      `CREDIT_WINDOW` and `Kind::WindowUpdate` and the DESIGN.md reservation.
+- [ ] Consider removing the supervisor's `--socket` debug mode once the
+      inherited-fd and serial transports cover all supported places.
+
+## v1
+
+Promotion gates (build → test → human approval → signed); tier policy
+enforcement; SSH places; macOS/Windows container tier via their native Linux
+guest APIs; egress filtering; developing Swing inside a Swing VM; SQLite and
+persistence; release packaging, signing, and updates; workspace modes.
+
+## post-v1
+
+Multi-agent topologies; GPU inference as a first-class container-tier workload;
+CI/fleet integration; attestation and provenance for promoted paths; warm pools
+and suspend/resume; alternative hypervisors if QEMU's attack surface becomes the
+constraint.

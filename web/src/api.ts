@@ -25,18 +25,20 @@ export function tierLabel(tier: Tier): string {
   return tier === "vm_container" ? "vm+container" : "container";
 }
 
-async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    let message = `${res.status} ${res.statusText}`;
-    try {
-      const body = await res.json();
-      if (body && body.error) message = body.error;
-    } catch {
-      /* ignore */
-    }
-    throw new Error(message);
+async function check(res: Response): Promise<Response> {
+  if (res.ok) return res;
+  let message = `${res.status} ${res.statusText}`;
+  try {
+    const body = await res.json();
+    if (body && body.error) message = body.error;
+  } catch {
+    /* ignore */
   }
-  return (await res.json()) as T;
+  throw new Error(message);
+}
+
+async function json<T>(res: Response): Promise<T> {
+  return (await (await check(res)).json()) as T;
 }
 
 export interface PlaceInfo {
@@ -61,8 +63,7 @@ export async function createVm(image: string): Promise<PlaceInfo> {
 }
 
 export async function deletePlace(id: string): Promise<void> {
-  const res = await fetch(`/api/places/${id}`, { method: "DELETE" });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  await check(await fetch(`/api/places/${id}`, { method: "DELETE" }));
 }
 
 export async function listContainers(place: string): Promise<ContainerInfo[]> {
@@ -89,8 +90,7 @@ export async function buildImage(): Promise<string> {
 }
 
 export async function destroyContainer(id: string): Promise<void> {
-  const res = await fetch(`/api/containers/${id}`, { method: "DELETE" });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  await check(await fetch(`/api/containers/${id}`, { method: "DELETE" }));
 }
 
 export async function listDir(id: string, path: string): Promise<DirEntry[]> {
@@ -101,10 +101,9 @@ export async function listDir(id: string, path: string): Promise<DirEntry[]> {
 }
 
 export async function readFile(id: string, path: string): Promise<string> {
-  const res = await fetch(
-    `/api/containers/${id}/fs/content?path=${encodeURIComponent(path)}`,
+  const res = await check(
+    await fetch(`/api/containers/${id}/fs/content?path=${encodeURIComponent(path)}`),
   );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return await res.text();
 }
 
@@ -113,28 +112,30 @@ export async function writeFile(
   path: string,
   content: string,
 ): Promise<void> {
-  const res = await fetch(
-    `/api/containers/${id}/fs/content?path=${encodeURIComponent(path)}`,
-    { method: "PUT", body: content },
+  await check(
+    await fetch(`/api/containers/${id}/fs/content?path=${encodeURIComponent(path)}`, {
+      method: "PUT",
+      body: content,
+    }),
   );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 }
 
 export async function mkdir(id: string, path: string): Promise<void> {
-  const res = await fetch(`/api/containers/${id}/fs/mkdir`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  await check(
+    await fetch(`/api/containers/${id}/fs/mkdir`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path }),
+    }),
+  );
 }
 
 export async function removePath(id: string, path: string): Promise<void> {
-  const res = await fetch(
-    `/api/containers/${id}/fs?path=${encodeURIComponent(path)}`,
-    { method: "DELETE" },
+  await check(
+    await fetch(`/api/containers/${id}/fs?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    }),
   );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 }
 
 export async function runCommand(
@@ -142,14 +143,14 @@ export async function runCommand(
   command: string,
   onData: (chunk: string) => void,
 ): Promise<void> {
-  const res = await fetch(`/api/containers/${id}/exec`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ argv: ["sh", "-c", command] }),
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`${res.status} ${res.statusText}`);
-  }
+  const res = await check(
+    await fetch(`/api/containers/${id}/exec`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ argv: ["sh", "-c", command] }),
+    }),
+  );
+  if (!res.body) throw new Error("response has no body");
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   for (;;) {

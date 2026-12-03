@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -8,6 +9,60 @@ use swing_core::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Mutex};
+
+pub mod fd;
+
+/// A failed request. `code` is set when the peer sent an `Err` frame, so
+/// callers can map error classes without parsing the message.
+#[derive(Debug)]
+pub struct RequestError {
+    code: Option<String>,
+    message: String,
+    source: Option<anyhow::Error>,
+}
+
+impl RequestError {
+    fn remote(e: ErrorBody) -> Self {
+        Self {
+            code: Some(e.code),
+            message: e.message,
+            source: None,
+        }
+    }
+
+    fn transport(e: anyhow::Error) -> Self {
+        Self {
+            code: None,
+            message: format!("{e:#}"),
+            source: Some(e),
+        }
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.code {
+            Some(code) => write!(f, "{code}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|e| e.as_ref() as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// A multiplexed SWP client. It can wrap a Unix socket, an inherited fd, a
 /// virtio-serial chardev, SSH stdio, or any other byte stream.
@@ -125,20 +180,23 @@ impl Client {
         })
     }
 
-    pub async fn request(&self, request: &Request) -> Result<Response> {
-        let mut stream = self.open_stream(request).await?;
+    pub async fn request(&self, request: &Request) -> Result<Response, RequestError> {
+        let mut stream = self
+            .open_stream(request)
+            .await
+            .map_err(RequestError::transport)?;
         loop {
             match stream.recv().await {
                 Some(frame) if frame.kind == Kind::Resp => {
-                    let response: Response = frame.decode()?;
+                    let response: Response = frame.decode().map_err(RequestError::transport)?;
                     return Ok(response);
                 }
                 Some(frame) if frame.kind == Kind::Err => {
-                    let e: ErrorBody = frame.decode()?;
-                    bail!("{}: {}", e.code, e.message);
+                    let e: ErrorBody = frame.decode().map_err(RequestError::transport)?;
+                    return Err(RequestError::remote(e));
                 }
                 Some(_) => continue,
-                None => bail!("control channel closed"),
+                None => return Err(RequestError::transport(anyhow!("control channel closed"))),
             }
         }
     }
@@ -253,6 +311,54 @@ mod tests {
 
         let frame = stream.recv().await.unwrap();
         assert_eq!(frame.kind, Kind::Resp);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_preserves_remote_error_code() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            let _hello = read_frame(&mut server_io).await.unwrap().unwrap();
+            write_frame(
+                &mut server_io,
+                &Frame::encode(
+                    0,
+                    Kind::HelloAck,
+                    &Hello {
+                        version: VERSION,
+                        role: Role::Supervisor,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let req = read_frame(&mut server_io).await.unwrap().unwrap();
+            write_frame(
+                &mut server_io,
+                &Frame::encode(
+                    req.stream,
+                    Kind::Err,
+                    &ErrorBody::new("not_found", "no such container"),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = Client::connect_stream(client_io).await.unwrap();
+        let err = client
+            .request(&Request::ListContainers)
+            .await
+            .expect_err("request should fail");
+
+        assert_eq!(err.code(), Some("not_found"));
+        assert_eq!(err.message(), "no such container");
+        assert_eq!(err.to_string(), "not_found: no such container");
 
         server.await.unwrap();
     }

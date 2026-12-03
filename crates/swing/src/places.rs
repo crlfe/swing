@@ -17,11 +17,9 @@ pub struct Place {
     pub vm: Option<Vm>,
 }
 
-#[allow(dead_code)]
 pub struct Vm {
     pub child: Child,
     pub dir: PathBuf,
-    pub log: PathBuf,
 }
 
 #[derive(Serialize, Clone)]
@@ -37,12 +35,7 @@ impl Place {
         PlaceInfo {
             id: self.id.clone(),
             tier: self.tier,
-            status: if self.vm.is_some() {
-                "running"
-            } else {
-                "running"
-            }
-            .to_string(),
+            status: "running".into(),
             image: self.image.clone(),
         }
     }
@@ -117,25 +110,10 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(qemu_args(&overlay, &log, kvm, firmware.as_ref(), 3));
 
-    // Hand QEMU the chardev as fd 3 instead of a filesystem socket. dup2 clears
-    // CLOEXEC; if it is already fd 3, clear CLOEXEC in place.
-    {
-        use std::os::unix::io::AsRawFd;
-        let qemu_fd = qemu_stream.as_raw_fd();
-        unsafe {
-            cmd.pre_exec(move || {
-                let rc = if qemu_fd == 3 {
-                    libc::fcntl(3, libc::F_SETFD, 0)
-                } else {
-                    libc::dup2(qemu_fd, 3)
-                };
-                if rc == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    // Hand QEMU the chardev as fd 3 instead of a filesystem socket.
+    use std::os::unix::io::AsRawFd;
+    let qemu_fd = qemu_stream.as_raw_fd();
+    swing_channel::fd::pass_as_3(&mut cmd, qemu_fd);
     cmd.kill_on_drop(true);
 
     let child = cmd.spawn().context("starting qemu")?;
@@ -179,7 +157,7 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         tier: Tier::VmContainer,
         image: Some(image.to_string()),
         client,
-        vm: Some(Vm { child, dir, log }),
+        vm: Some(Vm { child, dir }),
     })
 }
 

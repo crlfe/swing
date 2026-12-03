@@ -11,9 +11,7 @@ path = "src/main.rs"
 [dependencies]
 swing-core = { path = "../swing-core" }
 anyhow.workspace = true
-bytes.workspace = true
 libc.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

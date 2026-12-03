@@ -128,20 +128,10 @@ impl Layout {
     }
 }
 
-pub struct BootstrapArtifacts {
-    pub reginfo: PathBuf,
-    pub tarball: PathBuf,
-    pub extracted: bool,
-}
-
 /// Download (unless cached), verify, and extract the official Nix tarball into
 /// the base store. Does not register the store database; the caller runs
 /// `nix-store --load-db` inside a sandbox.
-pub async fn download_and_extract(
-    layout: &Layout,
-    cache: &Path,
-    force: bool,
-) -> Result<BootstrapArtifacts> {
+pub async fn download_and_extract(layout: &Layout, cache: &Path, force: bool) -> Result<PathBuf> {
     layout.ensure()?;
     std::fs::create_dir_all(cache)
         .with_context(|| format!("creating cache {}", cache.display()))?;
@@ -172,11 +162,7 @@ pub async fn download_and_extract(
         .canonicalize()
         .context(".reginfo missing from Nix tarball")?;
 
-    Ok(BootstrapArtifacts {
-        reginfo,
-        tarball,
-        extracted: true,
-    })
+    Ok(reginfo)
 }
 
 fn download(url: &str, dest: &Path) -> Result<()> {
