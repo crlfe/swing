@@ -9,7 +9,7 @@ companion: how to build, run, and test the current prototype.
 
 ## Status
 
-Prototype 1, milestone M3: multiple isolated containers per VM.
+Prototype 1 complete: M4 hardening and red-team checks.
 
 - Rust backend (`swing`), HTTP control plane with token auth, SSE events.
 - `swing-supervisor` and `swing-executor` speaking a framed protocol.
@@ -24,7 +24,9 @@ Prototype 1, milestone M3: multiple isolated containers per VM.
 - Preact web UI: places, containers, command runner, file browser, store
   bootstrap, promotion, image build, and VM boot.
 
-Not yet: hardening and red-team validation (M4).
+The red-team suite checks host-secret isolation, capabilities, read-only
+mounts, path and symlink escapes, network isolation, cross-container access,
+mount denial, and audit logging.
 
 ## Requirements
 
@@ -130,6 +132,7 @@ cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m2-smoke.sh  # boot a VM and use it
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m3-smoke.sh  # two containers, isolation
+SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m4-redteam.sh  # hardening checks
 ```
 
 `smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
@@ -160,6 +163,17 @@ namespaces, and a read-only view of the host toolchain. Containers cannot see
 one another's workspaces, and the VM has no NIC. The supervisor applies cgroup
 v2 limits (`memory.max`, `pids.max`, `cpu.max`) when it can create a cgroup;
 the host tier usually cannot, the root guest tier can.
+
+## Hardening
+
+- QEMU runs with `-nodefaults`, its own seccomp sandbox, a minimal device set
+  (one virtio disk, virtio-serial, serial log), and no NIC.
+- Containers run with all capabilities dropped, no-new-privs, private
+  namespaces, read-only host views, and only the workspace writable.
+- Exec requests have a 15-minute default timeout; per-request timeouts are
+  supported.
+- `/api/audit` returns the append-only event log, including every command and
+  every refused path or symlink escape.
 
 ## Security notes
 

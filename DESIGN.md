@@ -445,7 +445,7 @@ handling, streaming.
 *Done:* reads and writes round-trip in a VM container; a path-escape attempt is
 refused and logged.
 
-**M4 — Hardening and verification.**
+**M4 — Hardening and verification (implemented).**
 Tier badges and enforcement stubs, single-instance lock, teardown on exit,
 promotion logging, test suite, developer README.
 *Done:* the test plan below passes, with QEMU-dependent tests separable.
@@ -495,6 +495,8 @@ The README mirrors this section and adds the exact install commands.
 - Egress filtering for network-enabled containers.
 - Persistence and reattach; SQLite schema.
 - GPU device exposure and its effect on the container-tier threat model.
+- Per-container disk quotas and a bwrap seccomp deny-list (QEMU's seccomp
+  sandbox is enabled; container seccomp is still deferred).
 - Remote (SSH) places and their secret handling.
 
 ## 15. Roadmap

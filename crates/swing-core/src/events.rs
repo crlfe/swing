@@ -34,6 +34,14 @@ pub enum Event {
         container: String,
         code: i32,
     },
+    Command {
+        container: String,
+        argv: Vec<String>,
+    },
+    FsDenied {
+        container: String,
+        reason: String,
+    },
     StoreWrite {
         path: String,
         container: String,
@@ -61,6 +69,8 @@ impl Event {
             Event::ContainerCreated { .. } => "container_created",
             Event::ContainerState { .. } => "container_state",
             Event::ContainerExited { .. } => "container_exited",
+            Event::Command { .. } => "command",
+            Event::FsDenied { .. } => "fs_denied",
             Event::StoreWrite { .. } => "store_write",
             Event::PromotionRequested { .. } => "promotion_requested",
             Event::PromotionAccepted { .. } => "promotion_accepted",

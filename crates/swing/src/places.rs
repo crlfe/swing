@@ -144,6 +144,9 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
 
 fn qemu_args(overlay: &Path, control: &Path, log: &Path, kvm: bool) -> Vec<String> {
     vec![
+        "-nodefaults".into(),
+        "-sandbox".into(),
+        "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".into(),
         "-machine".into(),
         if kvm { "pc,accel=kvm" } else { "pc" }.into(),
         "-cpu".into(),

@@ -95,6 +95,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/containers/{id}/promote", post(promote))
         .route("/api/bootstrap", post(bootstrap))
         .route("/api/store", get(store_status))
+        .route("/api/audit", get(audit))
         .route("/api/images", post(build_image));
 
     let static_dir = web_dist_of();
@@ -432,13 +433,29 @@ fn fs_error(e: anyhow::Error) -> ApiError {
 
 async fn fs_call(state: &AppState, container: &str, op: FsOp) -> Result<FsResult, ApiError> {
     let client = container_client(state, container).await?;
-    let resp = client
+    let resp = match client
         .request(&Request::Fs {
             container: container.to_string(),
             op,
         })
         .await
-        .map_err(fs_error)?;
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            let message = format!("{e:#}");
+            if message.contains("escape") || message.contains("not_permitted") {
+                emit(
+                    state,
+                    Event::FsDenied {
+                        container: container.to_string(),
+                        reason: message.clone(),
+                    },
+                )
+                .await;
+            }
+            return Err(fs_error(e));
+        }
+    };
     match resp {
         CoreResponse::Fs(r) => Ok(r),
         other => Err(ApiError::new(
@@ -553,9 +570,20 @@ async fn fs_remove(
 async fn exec(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
-    Json(exec): Json<ExecRequest>,
+    Json(mut exec): Json<ExecRequest>,
 ) -> Result<Response, ApiError> {
     let client = container_client(&state, &id).await?;
+    if exec.timeout_ms.is_none() {
+        exec.timeout_ms = Some(15 * 60 * 1000);
+    }
+    emit(
+        &state,
+        Event::Command {
+            container: id.clone(),
+            argv: exec.argv.clone(),
+        },
+    )
+    .await;
     let stream = client.exec(Request::Exec {
         container: id,
         exec,
@@ -606,6 +634,10 @@ async fn bootstrap(State(state): State<AppState>) -> Result<Json<StoreStatus>, A
             format!("unexpected response {other:?}"),
         )),
     }
+}
+
+async fn audit(State(state): State<AppState>) -> Json<Vec<Event>> {
+    Json(state.log.lock().await.clone())
 }
 
 async fn store_status(State(state): State<AppState>) -> Result<Json<StoreStatus>, ApiError> {
