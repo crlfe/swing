@@ -183,7 +183,7 @@ An executor is launched as:
 
 ```
 bwrap --unshare-all --die-with-parent --new-session \
-      --clearenv --cap-drop ALL --no-new-privs \
+      --clearenv --cap-drop ALL \
       --proc /proc --dev /dev --tmpfs /tmp \
       --bind <rootfs> / \
       --ro-bind /nix /nix \                # or overlay, see §6

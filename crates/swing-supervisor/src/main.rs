@@ -333,7 +333,7 @@ fn spawn_bwrap(
         .arg("--clearenv")
         .arg("--cap-drop")
         .arg("ALL")
-        .arg("--no-new-privs")
+        // bwrap applies PR_SET_NO_NEW_PRIVS itself.
         .arg("--proc")
         .arg("/proc")
         .arg("--dev")
