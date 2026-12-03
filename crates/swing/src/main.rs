@@ -1,0 +1,170 @@
+mod server;
+mod supervisor_client;
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use swing_core::{paths, Event};
+use tracing::info;
+
+use server::AppState;
+
+#[derive(Parser, Debug)]
+#[command(name = "swing", version, about = "Hermetic development environments")]
+struct Args {
+    /// Port to bind on 127.0.0.1. 0 chooses a free port.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Override the data directory.
+    #[arg(long, env = "SWING_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Open the URL in the default browser.
+    #[arg(long)]
+    open: bool,
+    /// Test-only: run containers without bwrap.
+    #[arg(long, env = "SWING_UNSAFE_DIRECT")]
+    unsafe_direct: bool,
+}
+
+struct InstanceLock {
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    fn acquire(runtime_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(runtime_dir)?;
+        let path = runtime_dir.join("swing.lock");
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+                        .unwrap_or(true);
+                    if stale && attempt == 0 {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
+                    bail!("another swing instance is running (pid {})", pid.trim());
+                }
+                Err(e) => return Err(e).context("creating instance lock"),
+            }
+        }
+        bail!("could not acquire instance lock")
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let args = Args::parse();
+    let data_dir = args.data_dir.clone().unwrap_or_else(paths::data_dir);
+    server::ensure_dirs(&data_dir)?;
+
+    let runtime_dir = paths::runtime_dir();
+    let _lock = InstanceLock::acquire(&runtime_dir)?;
+    let socket = runtime_dir.join("supervisor.sock");
+
+    let supervisor_bin = std::env::var("SWING_SUPERVISOR_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("swing-supervisor")))
+                .unwrap_or_else(|| PathBuf::from("swing-supervisor"))
+        });
+
+    let mut supervisor =
+        server::start_supervisor(&supervisor_bin, &socket, &data_dir, args.unsafe_direct).await?;
+    if let Err(e) = server::wait_for_socket(&socket, 200).await {
+        let _ = supervisor.kill().await;
+        return Err(e);
+    }
+
+    let token = server::random_token();
+    let (events, _rx) = server::new_event_channel();
+    let state = AppState {
+        token: token.clone(),
+        supervisor_socket: socket.clone(),
+        events,
+        log: Default::default(),
+        data_dir: data_dir.clone(),
+        version: server::version(),
+    };
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
+        .await
+        .context("binding the local HTTP server")?;
+    let addr = listener.local_addr()?;
+    let url = format!("http://{}:{}/?token={}", addr.ip(), addr.port(), token);
+
+    server::emit(
+        &state,
+        Event::ServerStarted {
+            version: server::version().to_string(),
+            url: url.clone(),
+        },
+    )
+    .await;
+
+    println!("swing {}\n{url}", server::version());
+    if args.open {
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    }
+
+    let app = server::build_router(state);
+    info!(%addr, "http server listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("serving HTTP")?;
+
+    let _ = supervisor.kill().await;
+    let _ = supervisor.wait().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sig) = signal(SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

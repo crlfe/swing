@@ -1,0 +1,22 @@
+[package]
+name = "swing-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "swing-executor"
+path = "src/main.rs"
+
+[dependencies]
+swing-core = { path = "../swing-core" }
+anyhow.workspace = true
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

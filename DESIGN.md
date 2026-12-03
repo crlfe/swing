@@ -1,0 +1,497 @@
+# Swing — Design
+
+Status: draft for prototype 1
+Date: 2026-12-02
+
+## 1. Purpose
+
+Swing runs untrusted project code and untrusted LLM agents in disposable,
+hermetic environments. The primary unit of isolation is a QEMU microVM running
+NixOS; inside each VM, one or more lightweight bwrap containers provide the
+actual development/build/test environment. A lower-security mode runs the same
+containers directly on the host, for semi-trusted workloads that need hardware
+or network access and for bootstrapping.
+
+## 2. Goals and non-goals
+
+### Prototype 1 goals
+
+- Start a QEMU VM from a Nix-built image, with no network interface.
+- Run bwrap containers inside the VM and on the host, through one interface.
+- Bootstrap a Swing-managed Nix store using the official Nix binary tarball.
+- Build and promote packages into that store, including the VM image itself.
+- A web UI that browses and edits files inside a container.
+- All bootstrap, build, and test flows runnable without QEMU.
+
+### Prototype 1 non-goals
+
+- Any LLM or agent functionality.
+- Store promotion gates (tests, approvals, signatures).
+- Persistence, session reattach, or SQLite.
+- Network egress filtering.
+- macOS/Windows hosts.
+- GPU passthrough.
+- SSH/remote places.
+
+## 3. Terminology
+
+| Term | Meaning |
+| --- | --- |
+| **Place** | Where a supervisor runs: `host`, `vm`, or (future) `ssh`. |
+| **Supervisor** | Singleton process per place. Owns container lifecycle and multiplexes the channel. |
+| **Executor** | Per-container process, PID 1 inside bwrap. Serves filesystem, exec, and PTY requests. |
+| **Container** | One bwrap sandbox plus its executor. |
+| **Tier** | Isolation level: `container` (shared host kernel) or `vm+container`. |
+| **Store** | The Swing-managed Nix store, mounted at `/nix` inside containers. |
+| **Base** | The authoritative read-only portion of the store. |
+| **Overlay** | A per-container writable layer over base. |
+| **Promotion** | Copying paths from an overlay into base, with policy checks. |
+| **Image** | A NixOS qcow2 in the store, identified by its store path. |
+
+## 4. Threat model and isolation tiers
+
+Two adversaries:
+
+1. Untrusted project code. Builds, dev shells, tests, and editor tooling execute
+   arbitrary code by design. Nix's own sandbox covers derivations; bwrap covers
+   everything that runs outside one.
+2. Untrusted LLM agents. Assumed adversarial: prompt-injected by repository
+   content, capable of deliberate exfiltration or host attack.
+
+| Tier | Boundary | Is adversarial code acceptable? |
+| --- | --- | --- |
+| `container` | bwrap: namespaces, ro binds, cgroup limits, dropped capabilities | **No.** Shared kernel; a kernel bug escapes to the host. |
+| `vm+container` | QEMU microVM, then bwrap inside | Yes. VM is the security boundary. |
+
+Rules:
+
+- The container tier is for the human developer, semi-trusted workloads that
+  need network or devices (Nix downloads, GPU inference), and bootstrapping.
+- Any adversarial agent or untrusted project runs `vm+container`. The supervisor
+  enforces this from the tier field; the UI displays the tier of every session.
+- The VM has no NIC. All traffic crosses the virtio-serial channel to the host.
+- Secrets (model API keys, etc.) live only on the host side of that channel.
+
+## 5. Architecture
+
+```
+browser (Vite + Preact)
+   │  HTTP + token/cookie
+   ▼
+swing (Rust: CLI + localhost server + event log)
+   │  SWP over Unix socket        ┌─ future: SWP over ssh stdio
+   ▼                             │
+swing-supervisor (host or VM) ───┘
+   │  SWP over Unix socket
+   ├── swing-executor (container A)
+   └── swing-executor (container B)
+        each executor is PID 1 inside bwrap
+```
+
+Every connection is initiated from the more-privileged side outward: `swing`
+connects to the supervisor, the supervisor spawns executors and connects to them.
+Executors never dial out.
+
+### 5.1 Process model
+
+- `swing` — CLI and HTTP server. Owns the event log, VM lifecycle, and the
+  authoritative store. Takes a single-instance lock at
+  `$XDG_RUNTIME_DIR/swing/lock`.
+- `swing-supervisor` — one per place. Started by `swing` as a child on the host,
+  or as a systemd unit in the VM. Accepts container lifecycle commands, spawns
+  `swing-executor` inside bwrap, and muxes stream IDs.
+- `swing-executor` — one per container. Receives sandbox specs, execs commands,
+  serves the filesystem API, and reports exits.
+
+The host tier and VM tier run the same supervisor and executor binaries, so
+there is exactly one code path for container behavior.
+
+### 5.2 Places and backends
+
+A place is addressed by:
+
+```rust
+enum Place {
+    Host,
+    Vm { image: StorePath },
+    // Ssh { target: String },  // post-prototype
+}
+```
+
+`swing` obtains a channel to a place's supervisor through a transport:
+
+| Place | Transport |
+| --- | --- |
+| Host | Unix socket in `$XDG_RUNTIME_DIR/swing/` |
+| VM | virtio-serial port `swing.control` |
+| SSH (future) | stdio of `ssh host swing-supervisor --stdio` |
+
+Transports are byte streams; the framing layer is identical for all three.
+No transport is allowed to change protocol semantics.
+
+### 5.3 Wire protocol (SWP-1)
+
+Frame:
+
+```
++--------+-----------+---------+---------+
+| len u32| stream u32| type u16| payload |
++--------+-----------+---------+---------+
+```
+
+- `len` covers `stream + type + payload`.
+- Maximum frame 4 MiB. Bulk data is chunked at 256 KiB.
+- Payloads are `postcard`-encoded (compact, no schema drift hazards, `serde`).
+- Bits are big-endian.
+
+Connection lifecycle:
+
+1. `Hello { version, capabilities }` / `HelloAck`.
+2. Version mismatch is fatal; no negotiation in P1.
+3. Multiplexed streams follow.
+
+Stream types:
+
+| Type | Direction | Purpose |
+| --- | --- | --- |
+| `Control` | swing ↔ supervisor | Create/destroy/list containers, place status |
+| `Fs` | swing → executor | List, stat, read, write, mkdir, rename, remove |
+| `Exec` | swing → executor | Spawn, stdin, stdout, stderr, signal, exit |
+| `Store` | supervisor → swing | Promotion requests and results |
+| `Event` | supervisor → swing | Container/place state changes |
+
+Flow control: each stream starts with a 1 MiB credit window; the receiver
+returns `WindowUpdate` after consuming frames. A sender that exhausts credit
+blocks. Cancellation is a `Reset` frame usable on any stream. Exec timeouts are
+supervisor-enforced: `SIGTERM`, 2s grace, then `SIGKILL` to the container's
+cgroup.
+
+### 5.4 Supervisor
+
+- Holds a table of containers and their states:
+  `Creating → Running → Exited { code } → Destroyed`.
+- Spawns executors via bwrap (see 5.5) and routes `Fs`/`Exec` streams to them.
+- Enforces per-container cgroup v2 limits: `pids.max`, `memory.max`,
+  `cpu.max`, and an I/O weight.
+- Owns container teardown: kill cgroup, unmount overlay, remove runtime dirs.
+- `--die-with-parent` on every bwrap invocation; the supervisor itself exits if
+  its channel closes.
+
+### 5.5 Executor and sandbox spec
+
+An executor is launched as:
+
+```
+bwrap --unshare-all --die-with-parent --new-session \
+      --clearenv --cap-drop ALL --no-new-privs \
+      --proc /proc --dev /dev --tmpfs /tmp \
+      --bind <rootfs> / \
+      --ro-bind /nix /nix \                # or overlay, see §6
+      --bind <workspace> /workspace \
+      --setenv PATH /bin \
+      -- <rootfs>/bin/swing-executor
+```
+
+- `--unshare-all` includes the network namespace. The bootstrap tier opts out
+  with `--share-net`; ordinary containers never do.
+- `rootfs` is a Nix-built closure (a `buildEnv`/`symlinkJoin` containing the
+  executor, a shell, and coreutils), bound at `/`. This avoids binding the host
+  filesystem read-only and keeps the container's view minimal.
+- The workspace is the only writable host-provided path.
+- The executor receives the channel as an inherited file descriptor (or a Unix
+  socket path bound into the sandbox) and serves `Fs`/`Exec` on it.
+
+The very first bootstrap container is an explicit exception: it binds the host
+`/usr`, `/bin`, `/lib`, and `/lib64` read-only because no Nix-built rootfs
+exists yet.
+
+## 6. Nix store model
+
+### 6.1 Layout
+
+```
+$XDG_DATA_HOME/swing/
+├── nix/
+│   ├── store/                 # base store
+│   ├── var/nix/db/            # base DB
+│   ├── var/nix/log/
+│   └── conf/nix.conf
+├── images/                    # optional cache of built images (mirrors store)
+└── log/
+```
+
+Base `/nix` is bind-mounted at `/nix` inside every container. Paths therefore
+keep their baked-in `/nix/store/...` prefixes; no rewriting.
+
+### 6.2 Layers
+
+Each container gets a private overlay covering the **entire** `/nix` tree —
+store, `var/nix/db`, and `var/nix/log` together. Lower: base (read-only).
+Upper: a per-container directory, discarded unless promoted.
+
+Overlay implementation: bwrap `--overlay-src`/`--overlay` where the kernel
+supports unprivileged overlayfs (≥ 5.11), otherwise `fuse-overlayfs`. Both are
+established before bwrap starts, or via bwrap's overlay options if available.
+
+Keeping the DB in the same upper as store writes is deliberate: a shared DB over
+an overlaid store produces "path exists but is not registered" failures.
+
+Nix configuration inside containers:
+
+- Single-user mode (no daemon, no `nixbld` users).
+- `sandbox = false`. bwrap is the sandbox; nested Nix sandboxing in a user
+  namespace is unreliable.
+- `SSL_CERT_FILE` points at a cacert in the store.
+- `NIX_CONF_DIR`, `NIX_STATE_DIR`, `NIX_LOG_DIR` point inside the overlay.
+
+### 6.3 Bootstrap
+
+`swing bootstrap`:
+
+1. Downloads the official Nix binary tarball for the host architecture.
+2. Verifies the published checksum (and signature where available).
+3. Extracts into base `/nix` and registers its paths in the base DB.
+4. Builds the first container rootfs closure and promotes it.
+
+This is a trusted operation: the artifact is hash-verified before it is allowed
+to touch base. It may run inside a network-enabled bootstrap container for
+uniformity, but its writes to base are gated on verification, not on the
+sandbox. Ordinary workload containers never write base.
+
+A repo checkout performs this full bootstrap on first run. A release ships a
+prebuilt VM image and a minimal base store; `swing` verifies a manifest and
+skips the download.
+
+### 6.4 Promotion
+
+Promotion moves paths from a container's overlay into base.
+
+1. The container (via supervisor) sends `Promote { paths, closure }`.
+2. Validation:
+   - every path exists in that container's upper;
+   - no path already exists in base with different content (content addressing
+     makes this a corruption signal, not a conflict);
+   - the path is inside `/nix/store` and has a valid store-path form.
+3. Transfer uses `nix-store --export` inside the container and
+   `nix-store --import` into base. Import writes the DB entries, so base stays
+   consistent without hand-editing the DB.
+4. Every promotion is recorded as an event, accepted or rejected.
+
+P1 rejects any promotion that would replace an existing base store path. Gate
+hooks (tests, approvals, signatures) attach at step 2 later.
+
+### 6.5 VM images
+
+The VM image is a NixOS qcow2 built inside a container and promoted like any
+other derivation, so `ImageId` is its store path.
+
+Store paths are read-only, so QEMU boots with an ephemeral overlay disk:
+
+```
+qemu-system-x86_64 ... \
+  -drive file=$RUNTIME/disk.qcow2,if=virtio,format=qcow2 \
+  -device virtio-serial-pci \
+  -chardev socket,fd=3,id=swing \
+  -device virtserialport,chardev=swing,name=swing.control
+```
+
+where `$RUNTIME/disk.qcow2` has the store image as its backing file. The VM
+gets no NIC. Defaults: 2 vCPU, 2048 MiB RAM, 8 GiB sparse disk.
+
+## 7. Filesystem API
+
+The file browser is the application layer of P1, but the API is the same one the
+agent will use in P2. It is capability-based:
+
+- The only root is the container's `/workspace`.
+- Paths are relative. Resolution uses `openat2(RESOLVE_BENEATH)` or `cap-std`
+  directory handles; no string path joins, no `..` escape, no symlink escape.
+- Operations: `list`, `stat`, `read`, `write`, `mkdir`, `rename`, `remove`.
+- Reads and writes are chunked at 256 KiB. Single-request reads cap at 4 MiB.
+- Symlinks are reported but not followed when the target leaves the root.
+- Text/binary detection drives preview; large files stream rather than buffer.
+- Errors carry a stable code (`NotFound`, `NotPermitted`, `IsDirectory`, ...).
+
+The API is served by the executor, so the browser sees the container's actual
+view, including overlay layers.
+
+## 8. Host control plane
+
+### 8.1 Authentication
+
+`swing` binds `127.0.0.1:0`, generates a 32-byte token, and prints:
+
+```
+http://127.0.0.1:<port>/?token=<base64url>
+```
+
+- On first request the token is exchanged for an `HttpOnly; SameSite=Strict;
+  Path=/` cookie, followed by a 302 to strip the token from the URL.
+- `Host` must be `127.0.0.1:<port>` or `localhost:<port>`. `Origin` is validated
+  on state-changing requests. Requests with `Sec-Fetch-Site: cross-site` are
+  rejected. No CORS headers are emitted.
+- `Referrer-Policy: no-referrer`; CSP allows only same-origin assets.
+- The token never enters JavaScript or `localStorage`.
+- The server refuses to start if the port is already bound.
+
+### 8.2 Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/session` | Exchange token for cookie |
+| `GET` | `/api/places` | List places and status |
+| `POST` | `/api/places` | Create a place (host or vm) |
+| `DELETE` | `/api/places/:id` | Destroy a place and its containers |
+| `GET` | `/api/places/:id/containers` | List containers |
+| `POST` | `/api/places/:id/containers` | Create a container from a spec |
+| `DELETE` | `/api/containers/:id` | Destroy a container |
+| `GET` | `/api/containers/:id/fs?path=` | List a directory |
+| `GET` | `/api/containers/:id/fs/content?path=` | Read a file |
+| `PUT` | `/api/containers/:id/fs/content?path=` | Write a file |
+| `POST` | `/api/containers/:id/fs/mkdir` | Create a directory |
+| `POST` | `/api/containers/:id/fs/rename` | Rename |
+| `DELETE` | `/api/containers/:id/fs?path=` | Remove |
+| `GET` | `/api/events` | SSE stream of events |
+| `POST` | `/api/bootstrap` | Bootstrap the store |
+| `POST` | `/api/images` | Build the VM image |
+| `POST` | `/api/promote` | Promote paths from a container |
+
+### 8.3 Events
+
+`swing` folds an append-only `Vec<Event>` and broadcasts new events over SSE.
+
+```rust
+enum Event {
+    ServerStarted { version: String },
+    BootstrapStarted,
+    BootstrapFinished { store_entries: u64 },
+    PlaceCreated { place: PlaceId, tier: Tier },
+    PlaceExited { place: PlaceId, status: ExitStatus },
+    ContainerCreated { container: ContainerId, place: PlaceId },
+    ContainerExited { container: ContainerId, code: i32 },
+    StoreWrite { path: StorePath, container: ContainerId },
+    PromotionRequested { paths: Vec<StorePath> },
+    PromotionAccepted { paths: Vec<StorePath> },
+    PromotionRejected { paths: Vec<StorePath>, reason: String },
+}
+```
+
+The in-memory log is the source of truth for P1. Persistence later means adding
+a sink, not restructuring callers.
+
+## 9. State and lifecycle
+
+- `swing` owns all lifetime. Killing `swing` tears down every place and
+  container. There is no reattach in P1.
+- A single-instance lock prevents two servers.
+- Places are referenced by stable IDs for the lifetime of the process.
+- Container specs are immutable after creation; changing one means recreate.
+
+## 10. Prototype 1 demo
+
+1. `swing` starts, prints a URL; the browser opens to an empty dashboard.
+2. The user bootstraps the store; the event log shows progress.
+3. The user creates a host-tier network-enabled container and builds the VM
+   image in it; the image is promoted into the store.
+4. The user creates a VM place from that image; the VM boots with no NIC.
+5. The user creates a container inside the VM and browses, edits, creates, and
+   deletes files in `/workspace`.
+6. Every session displays its tier; the store panel shows promoted paths.
+
+## 11. Prototype 1 milestones
+
+**M0 — Skeleton.**
+Rust workspace, `swing` server with token/cookie auth, Preact dashboard, SWP
+framing, host supervisor, executor, exec with streamed stdio, event log.
+*Done:* launch `uname -a` in a host-tier container from the browser and see
+output; no QEMU involved.
+
+**M1 — Bootstrap and store.**
+Download/verify Nix, populate base, network-enabled container, run `nix --version`,
+build a trivial derivation into an overlay, promote it.
+*Done:* host base store gains the package exactly once; a second promote of the
+same path is rejected; no network is needed for the second container.
+
+**M2 — Image and VM.**
+Build the NixOS qcow2 in a container, promote it, boot it with virtio-serial and
+no NIC, start `swing-supervisor` in the guest, create a container there.
+*Done:* the whole flow works from the UI, and `swing` never passed a NIC to
+QEMU.
+
+**M3 — File browser.**
+Capability-based fs API, rw browsing and editing in both tiers, binary/text
+handling, streaming.
+*Done:* reads and writes round-trip in a VM container; a path-escape attempt is
+refused and logged.
+
+**M4 — Hardening and verification.**
+Tier badges and enforcement stubs, single-instance lock, teardown on exit,
+promotion logging, test suite, developer README.
+*Done:* the test plan below passes, with QEMU-dependent tests separable.
+
+## 12. Test plan
+
+**Unit.** Frame codec and negotiated limits; path resolution and symlink policy;
+store path validation; event folding.
+
+**Integration, no QEMU.**
+- Bootstrap from a local tarball fixture.
+- `nix build` in an overlay, promote, verify base is unchanged on a rejected
+  promote.
+- Filesystem round-trip and path-escape attempts.
+- Network isolation: a container without `--share-net` cannot reach the host.
+- Exec timeout kills the whole cgroup.
+- Killing `swing` leaves no bwrap or overlay processes.
+
+**Integration, QEMU.**
+- VM boots from a promoted image with no NIC.
+- Supervisor handshake and container creation over virtio-serial.
+- File browser round-trip inside the VM.
+- Teardown removes the overlay disk.
+
+CI runs the no-QEMU suite everywhere. QEMU tests need `/dev/kvm` and therefore a
+self-hosted runner or a nightly job.
+
+## 13. Development environment
+
+- Linux with user namespaces enabled and a working `bubblewrap` (≥ 0.8).
+- Kernel ≥ 5.11 for unprivileged overlayfs; 6.1+ recommended.
+- `fuse-overlayfs` as a fallback where overlayfs in a user namespace is
+  unavailable.
+- `/dev/kvm` for the QEMU test group only.
+- Recent Rust toolchain; Node + pnpm for the web app.
+- Some distributions restrict unprivileged user namespaces (AppArmor on
+  Ubuntu 24.04+). `swing` detects this at startup and prints remediation rather
+  than running with a degraded sandbox.
+
+The README mirrors this section and adds the exact install commands.
+
+## 14. Deferred decisions
+
+- Nix DB/log/GC details and base-store garbage collection.
+- Promotion gates: which checks run, where approvals live, how signatures work.
+- Workspace modes: live share versus copy-and-diff for adversarial agents.
+- Egress filtering for network-enabled containers.
+- Persistence and reattach; SQLite schema.
+- GPU device exposure and its effect on the container-tier threat model.
+- Remote (SSH) places and their secret handling.
+
+## 15. Roadmap
+
+**Prototype 2 — agent harness.** Put `@xterm/xterm` in the web app and connect
+it to `opencode --standalone` running inside a container, with a host-side
+proxy injecting the API key. The harness lives in the container, so its
+capabilities match the code it runs. User interaction is an event stream with
+supervisor-enforced approvals; the model proxy owns credentials, budgets, and
+transcripts. Remaining design work: approval RPC shape and how changes are
+surfaced to the user.
+
+**v1.** Promotion gates (build → test → human approval → signed); tier policy
+enforcement; SSH places; macOS/Windows container tier via their native Linux
+guest APIs; egress filtering; developing Swing inside a Swing VM; SQLite and
+persistence; release packaging, signing, and updates; workspace modes.
+
+**post-v1.** Multi-agent topologies; GPU inference as a first-class
+container-tier workload; CI/fleet integration; attestation and provenance for
+promoted paths; warm pools and suspend/resume; alternative hypervisors if QEMU's
+attack surface becomes the constraint.
