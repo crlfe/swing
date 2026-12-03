@@ -118,9 +118,10 @@ use separate VMs for trust or confidentiality boundaries.
 
 ## VM places
 
-The guest image is a NixOS qcow2 containing `swing-supervisor` as a systemd
-service and `bubblewrap` for containers. It is built by a network-enabled
-container and promoted into the base store like any other derivation.
+The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
+`swing-supervisor`, `nix-daemon`, and `bubblewrap`. It is built with
+`systemd-repart` inside the host-tier Nix sandbox — no inner VM and no
+`make-disk-image` — then promoted into the base store like any other derivation.
 
 1. Build statically linked guest binaries:
 
@@ -131,14 +132,17 @@ container and promoted into the base store like any other derivation.
    They land in `target/debug/guest/`. Set `SWING_GUEST_BIN_DIR` to override
    the location. Static linking avoids depending on the host's glibc.
 
-2. Click **Build image** (or `POST /api/images`). This runs
-   `nix build ... system.build.images.qemu` inside a container, then promotes
-   the resulting store path. Expect several minutes and a few GB on first run.
+2. Click **Build image** (or `POST /api/images`). This builds the repart image
+   inside a container, then promotes the resulting store path. Expect a few
+   minutes and a few GB on first run. The output is a store directory
+   containing `swing.raw`.
 
 3. Click **Boot VM** with the image path (or `POST /api/places` with
-   `{"tier":"vm_container","image":"/nix/store/...-nixos-image-....qcow2"}`).
-   The VM boots with an ephemeral qcow2 overlay, no NIC, a virtio-serial port
+   `{"tier":"vm_container","image":"/nix/store/...-swing"}`). The VM boots with
+   an ephemeral qcow2 overlay over the raw image, no NIC, a virtio-serial port
    named `swing.control`, and a serial console log under the data directory.
+   Booting the EFI image needs OVMF; `swing` looks for it under
+   `/usr/share/OVMF` or `/usr/share/edk2/x64`.
 
 4. Create a container inside the VM and run commands or browse files. The guest
    supervisor is reached over the same framed protocol as the host supervisor.
@@ -149,10 +153,10 @@ container and promoted into the base store like any other derivation.
 cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
-SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m2-smoke.sh  # boot a VM and use it
-SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m3-smoke.sh  # two containers, isolation
-SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m4-redteam.sh  # hardening checks
-SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/daemon-smoke.sh  # guest daemon builds
+SWING_IMAGE=/path/to/swing.raw ./scripts/m2-smoke.sh  # boot a VM and use it
+SWING_IMAGE=/path/to/swing.raw ./scripts/m3-smoke.sh  # two containers, isolation
+SWING_IMAGE=/path/to/swing.raw ./scripts/m4-redteam.sh  # hardening checks
+SWING_IMAGE=/path/to/swing.raw ./scripts/daemon-smoke.sh  # guest daemon builds
 ```
 
 `smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
@@ -194,6 +198,20 @@ the host tier usually cannot, the root guest tier can.
   supported.
 - `/api/audit` returns the append-only event log, including every command and
   every refused path or symlink escape.
+
+## Persistent development state
+
+The repository and `target/` survive reboots. To keep the Nix base store,
+images, and VM runtime state under `$HOME` as well, source the dev environment:
+
+```sh
+source scripts/dev-env.sh      # SWING_DATA_DIR=~/swing-dev
+mkdir -p "$SWING_DATA_DIR"
+PROFILE=release ./scripts/build-guest-bin.sh
+./target/debug/swing --open
+```
+
+The `/tmp` directories used by the smoke scripts are only ephemeral test state.
 
 ## Security notes
 

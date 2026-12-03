@@ -66,9 +66,17 @@ fn has_guest_bins(dir: &Path) -> bool {
 }
 
 pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
-    let image_path = Path::new(image);
-    let disk =
-        find_qcow2(image_path).with_context(|| format!("no qcow2 image found at {image}"))?;
+    // The API reports the image as a store path inside the container. Translate
+    // it to the host-side base store.
+    let translated;
+    let image_path: &Path = if image.starts_with("/nix/store/") {
+        translated = data_dir.join(image.trim_start_matches('/'));
+        &translated
+    } else {
+        Path::new(image)
+    };
+    let (disk, backing_format) =
+        find_image(image_path).with_context(|| format!("no disk image found at {image}"))?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let dir = data_dir.join("vms").join(&id);
@@ -84,7 +92,7 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         .arg("-b")
         .arg(&disk)
         .arg("-F")
-        .arg("qcow2")
+        .arg(backing_format)
         .arg(&overlay)
         .status()
         .await
@@ -94,9 +102,27 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     }
 
     let kvm = Path::new("/dev/kvm").exists();
+    // The repart image is EFI/UKI and needs OVMF. Keep a per-VM NVRAM copy so
+    // boot entries do not leak between VMs.
+    let firmware = if backing_format == "raw" {
+        let (code, vars) =
+            find_ovmf().context("OVMF firmware is required for the EFI image but was not found")?;
+        let vars_copy = dir.join("OVMF_VARS.fd");
+        std::fs::copy(&vars, &vars_copy).with_context(|| format!("copying {}", vars.display()))?;
+        Some((code, vars_copy))
+    } else {
+        None
+    };
+
     let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(qemu_args(&overlay, &control_socket, &log, kvm))
-        .kill_on_drop(true);
+    cmd.args(qemu_args(
+        &overlay,
+        &control_socket,
+        &log,
+        kvm,
+        firmware.as_ref(),
+    ))
+    .kill_on_drop(true);
 
     let child = cmd.spawn().context("starting qemu")?;
 
@@ -112,21 +138,37 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         bail!("qemu did not create the control socket");
     }
 
-    let client = match tokio::time::timeout(
-        Duration::from_secs(180),
-        Client::connect(&control_socket),
-    )
-    .await
-    {
-        Ok(Ok(client)) => client,
-        Ok(Err(e)) => {
-            let _ = std::fs::read_to_string(&log).map(|s| {
-                tracing::warn!(serial = %s, "guest serial log");
-            });
-            return Err(e);
+    // Do not send the protocol handshake until the guest supervisor has opened
+    // the virtio port. QEMU does not buffer data written to a virtio-serial
+    // chardev before the guest opens the port, so an early Hello would be lost.
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(text) = tokio::fs::read_to_string(&log).await {
+            if text.contains("serial channel open") || text.contains("serving virtio-serial") {
+                break;
+            }
         }
-        Err(_) => bail!("timed out waiting for the guest supervisor"),
-    };
+        if tokio::time::Instant::now() > marker_deadline {
+            // Images built before console logging was enabled still work: give
+            // the guest time to come up, then attempt the handshake anyway.
+            tracing::warn!("guest supervisor readiness marker not seen; attempting handshake");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let client =
+        match tokio::time::timeout(Duration::from_secs(60), Client::connect(&control_socket)).await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(e)) => {
+                let _ = std::fs::read_to_string(&log).map(|s| {
+                    tracing::warn!(serial = %s, "guest serial log");
+                });
+                return Err(e);
+            }
+            Err(_) => bail!("timed out waiting for the guest supervisor handshake"),
+        };
 
     Ok(Place {
         id,
@@ -142,7 +184,13 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
     })
 }
 
-fn qemu_args(overlay: &Path, control: &Path, log: &Path, kvm: bool) -> Vec<String> {
+fn qemu_args(
+    overlay: &Path,
+    control: &Path,
+    log: &Path,
+    kvm: bool,
+    firmware: Option<&(PathBuf, PathBuf)>,
+) -> Vec<String> {
     vec![
         "-nodefaults".into(),
         "-sandbox".into(),
@@ -177,22 +225,70 @@ fn qemu_args(overlay: &Path, control: &Path, log: &Path, kvm: bool) -> Vec<Strin
         format!("file:{}", log.display()),
         "-no-reboot".into(),
     ]
+    .into_iter()
+    .chain(firmware.into_iter().flat_map(|(code, vars)| {
+        [
+            "-drive".to_string(),
+            format!("if=pflash,format=raw,readonly=on,file={}", code.display()),
+            "-drive".to_string(),
+            format!("if=pflash,format=raw,file={}", vars.display()),
+        ]
+    }))
+    .collect()
 }
 
-fn find_qcow2(path: &Path) -> Result<PathBuf> {
-    if path.is_file() && path.extension().map(|e| e == "qcow2").unwrap_or(false) {
-        return Ok(path.to_path_buf());
+fn image_format(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("qcow2") => Some("qcow2"),
+        Some("raw") => Some("raw"),
+        _ => None,
+    }
+}
+
+fn find_image(path: &Path) -> Result<(PathBuf, &'static str)> {
+    if let Some(format) = image_format(path) {
+        if path.is_file() {
+            return Ok((path.to_path_buf(), format));
+        }
     }
     if path.is_dir() {
+        let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.extension().map(|e| e == "qcow2").unwrap_or(false) {
-                return Ok(p);
+            if let Some(format) = image_format(&p) {
+                candidates.push((p, format));
             }
         }
+        // Prefer the repart raw image over an older qcow2.
+        candidates.sort_by_key(|(_, format)| if *format == "raw" { 0 } else { 1 });
+        if let Some(found) = candidates.into_iter().next() {
+            return Ok(found);
+        }
     }
-    bail!("{} does not contain a .qcow2 file", path.display())
+    bail!("{} does not contain a .raw or .qcow2 file", path.display())
+}
+
+fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
+    for (code, vars) in [
+        (
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        ),
+        (
+            "/usr/share/edk2/x64/OVMF_CODE.fd",
+            "/usr/share/edk2/x64/OVMF_VARS.fd",
+        ),
+        (
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/OVMF/OVMF_VARS.fd",
+        ),
+    ] {
+        if Path::new(code).is_file() && Path::new(vars).is_file() {
+            return Some((PathBuf::from(code), PathBuf::from(vars)));
+        }
+    }
+    None
 }
 
 pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> Result<String> {
@@ -217,9 +313,7 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
         network: Network::Unrestricted,
         workspace: Some(workspace.to_string_lossy().to_string()),
         rootfs: None,
-        // The image builder runs an inner VM and needs devices that the Nix
-        // sandbox does not provide; this is a trusted build of our own image.
-        env: vec![("SWING_NO_SANDBOX".into(), "1".into())],
+        env: Vec::new(),
         limits: Default::default(),
     };
 
@@ -295,11 +389,20 @@ let
   system = import (nixpkgs + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
     modules = [
-      ({ lib, pkgs, modulesPath, ... }: {
-        imports = [ (modulesPath + "/profiles/qemu-guest.nix") ];
+      ({ config, lib, pkgs, modulesPath, ... }:
+        let
+          nixRegistration = pkgs.closureInfo {
+            rootPaths = [ config.system.build.toplevel ];
+          };
+        in {
+        imports = [
+          (modulesPath + "/image/repart.nix")
+          (modulesPath + "/profiles/qemu-guest.nix")
+        ];
         system.stateVersion = "25.11";
         networking.hostName = "swing";
-        boot.kernelParams = [ "console=ttyS0,115200" "console=tty0" ];
+        boot.kernelParams = [ "console=tty0" "console=ttyS0,115200" ];
+        boot.loader.grub.enable = false;
         services.getty.autologinUser = "root";
         documentation.enable = false;
         environment.systemPackages = with pkgs; [
@@ -319,6 +422,21 @@ let
         security.allowUserNamespaces = true;
         security.unprivilegedUsernsClone = true;
 
+        # The repart image copies the store closure but not the Nix database.
+        # Register it before nix-daemon starts so bundled paths are valid.
+        systemd.services.swing-nix-register = {
+          description = "Register the Nix store closure";
+          before = [ "nix-daemon.service" ];
+          requiredBy = [ "nix-daemon.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p /nix/var/nix/db /nix/var/nix/log /nix/var/nix/profiles /nix/var/nix/gcroots";
+            StandardInput = "file:/nix/var/nix/registration";
+            ExecStart = "${config.nix.package}/bin/nix-store --load-db";
+          };
+        };
+
         users.groups.swing = { gid = 1000; };
         users.users.swing = {
           isNormalUser = true;
@@ -335,15 +453,48 @@ let
             ExecStart = "${swing}/bin/swing-supervisor --serial /dev/virtio-ports/swing.control --executor ${swing}/bin/swing-executor --data-dir /var/lib/swing";
             Restart = "always";
             RestartSec = 1;
+            StandardOutput = "journal+console";
+            StandardError = "journal+console";
           };
           path = [ pkgs.bubblewrap pkgs.coreutils pkgs.bash ];
         };
-        virtualisation.diskSize = 2048;
+
+        system.image.id = "swing";
+        fileSystems."/" = {
+          device = "/dev/disk/by-partlabel/root";
+          fsType = "ext4";
+        };
+        image.repart = {
+          name = "swing";
+          sectorSize = 512;
+          partitions = {
+            esp = {
+              contents = {
+                "/EFI/BOOT/BOOTX64.EFI".source =
+                  "${pkgs.systemd}/lib/systemd/boot/efi/systemd-bootx64.efi";
+                "/EFI/Linux/${config.system.boot.loader.ukiFile}".source =
+                  "${config.system.build.uki}/${config.system.boot.loader.ukiFile}";
+              };
+              repartConfig = { Type = "esp"; Format = "vfat"; SizeMinBytes = "64M"; };
+            };
+            root = {
+              storePaths = [ config.system.build.toplevel ];
+              contents."/nix/var/nix/registration".source = "${nixRegistration}/registration";
+              repartConfig = {
+                Type = "root";
+                Format = "ext4";
+                Label = "root";
+                SizeMinBytes = "4G";
+                SizeMaxBytes = "4G";
+              };
+            };
+          };
+        };
       })
     ];
   };
 in
-system.config.system.build.images.qemu
+system.config.system.build.image
 "#;
 
 #[cfg(test)]
@@ -357,6 +508,7 @@ mod tests {
             Path::new("/tmp/control.sock"),
             Path::new("/tmp/serial.log"),
             true,
+            None,
         );
         assert!(args.windows(2).any(|w| w == ["-nic", "none"]));
         assert!(!args.iter().any(|a| a == "-netdev"));

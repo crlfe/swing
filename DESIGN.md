@@ -47,7 +47,7 @@ or network access and for bootstrapping.
 | **Session store** | A per-container hardlink tree over base, used on the host tier. |
 | **Promotion** | Copying paths from a session store into base, with policy checks. |
 | **Guest daemon** | The VM's `nix-daemon`, which owns the guest store and runs sandboxed builds. |
-| **Image** | A NixOS qcow2 in the store, identified by its store path. |
+| **Image** | A NixOS raw (GPT/EFI) image in the store, identified by its store path. |
 
 ## 4. Threat model and isolation tiers
 
@@ -259,8 +259,9 @@ The session is discarded on teardown. Nix runs in single-user mode with
 for each build, so the sandbox works inside bwrap even though bwrap has dropped
 all capabilities. The build sees the store and a private `/tmp`, not the
 container's workspace, the host filesystem, or the network. This needs
-unprivileged user namespaces on the host. Image-build containers opt out
-(`SWING_NO_SANDBOX=1`) because `make-disk-image` needs devices and an inner VM.
+unprivileged user namespaces on the host. Image builds no longer opt out: the
+repart image is built by `systemd-repart` in the same sandbox.
+(`SWING_NO_SANDBOX=1` remains available for exceptional builds.)
 
 The session store and its database remain writable by the container, so
 promotion is still an explicit trust decision: the host tier is for
@@ -327,21 +328,29 @@ attach at step 2 later.
 
 ### 6.5 VM images
 
-The VM image is a NixOS qcow2 built inside a container and promoted like any
-other derivation, so `ImageId` is its store path.
+The VM image is a NixOS raw GPT/EFI image built with `systemd-repart` inside a
+container and promoted like any other derivation, so `ImageId` is its store
+path. The repart build runs entirely in the Nix sandbox: no inner VM and no
+device access. It copies the store closure into the root partition; a oneshot
+service registers that closure in the Nix database before `nix-daemon` starts,
+because the repart image does not run `nixos-install`.
 
-Store paths are read-only, so QEMU boots with an ephemeral overlay disk:
+The EFI image needs OVMF at boot. Store paths are read-only, so QEMU boots with
+an ephemeral qcow2 overlay over the raw image:
 
 ```
 qemu-system-x86_64 ... \
+  -drive if=pflash,format=raw,readonly=on,file=<OVMF_CODE.fd> \
+  -drive if=pflash,format=raw,file=$RUNTIME/OVMF_VARS.fd \
   -drive file=$RUNTIME/disk.qcow2,if=virtio,format=qcow2 \
   -device virtio-serial-pci \
   -chardev socket,fd=3,id=swing \
   -device virtserialport,chardev=swing,name=swing.control
 ```
 
-where `$RUNTIME/disk.qcow2` has the store image as its backing file. The VM
-gets no NIC. Defaults: 2 vCPU, 2048 MiB RAM, 8 GiB sparse disk.
+where `$RUNTIME/disk.qcow2` has the raw store image as its backing file
+(`qemu-img create -F raw`). The VM gets no NIC. Defaults: 2 vCPU, 2048 MiB RAM,
+and a 4 GiB root partition in the image.
 
 ## 7. Filesystem API
 
@@ -458,7 +467,7 @@ build a trivial derivation into an overlay, promote it.
 same path is rejected; no network is needed for the second container.
 
 **M2 — Image and VM.**
-Build the NixOS qcow2 in a container, promote it, boot it with virtio-serial and
+Build the NixOS raw image in a container, promote it, boot it with virtio-serial and
 no NIC, start `swing-supervisor` in the guest, create a container there.
 *Done:* the whole flow works from the UI, and `swing` never passed a NIC to
 QEMU.
