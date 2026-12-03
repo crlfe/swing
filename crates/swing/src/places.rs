@@ -217,7 +217,9 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
         network: Network::Unrestricted,
         workspace: Some(workspace.to_string_lossy().to_string()),
         rootfs: None,
-        env: Vec::new(),
+        // The image builder runs an inner VM and needs devices that the Nix
+        // sandbox does not provide; this is a trusted build of our own image.
+        env: vec![("SWING_NO_SANDBOX".into(), "1".into())],
         limits: Default::default(),
     };
 

@@ -93,8 +93,18 @@ containers. The host does not need Nix installed.
    any attempt to replace an existing base path.
 4. Offline containers then see the promoted path.
 
+Host-tier containers run single-user Nix with `sandbox = true` and
+`sandbox-fallback = false`. Nix creates a user namespace for each build, so the
+sandbox works inside bwrap even though bwrap has dropped all capabilities. The
+build sees the store and a private `/tmp`, not the container's workspace, the
+host filesystem, or the network. This requires unprivileged user namespaces on
+the host. Image builds opt out (`SWING_NO_SANDBOX=1`) because they need devices
+and an inner VM.
+
 The host-tier session store is a hardlink farm. Store paths are immutable, so
-this is safe; the tradeoff is O(paths) work per container start.
+this is safe; the tradeoff is O(paths) work per container start. The session
+database is still writable by the container, so host-tier promotion remains a
+semi-trusted path; use the VM tier for adversarial projects.
 
 ## Guest builds
 

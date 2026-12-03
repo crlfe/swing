@@ -68,8 +68,9 @@ Rules:
 
 - The container tier is for the human developer, semi-trusted workloads that
   need network or devices (Nix downloads, GPU inference), and bootstrapping.
-  It uses a private hardlink session store and local Nix (`sandbox = false`);
-  the container is the only boundary, and promotion is explicit.
+  It uses a private hardlink session store and local Nix with the userns
+  sandbox enabled; the container is still the only boundary, its session
+  database is writable, and promotion is explicit.
 - Any adversarial agent or untrusted project runs `vm+container`. The supervisor
   enforces this from the tier field; the UI displays the tier of every session.
 - In the VM tier the guest `nix-daemon` owns the store, database, and log and
@@ -254,8 +255,17 @@ The two tiers use different store models.
   because Nix mutates these in place.
 
 The session is discarded on teardown. Nix runs in single-user mode with
-`sandbox = false`; bwrap is the boundary. Promotion is explicit. Keeping the
-database in the same writable tree avoids the "path exists but is not
+`sandbox = true` and `sandbox-fallback = false`. Nix creates a user namespace
+for each build, so the sandbox works inside bwrap even though bwrap has dropped
+all capabilities. The build sees the store and a private `/tmp`, not the
+container's workspace, the host filesystem, or the network. This needs
+unprivileged user namespaces on the host. Image-build containers opt out
+(`SWING_NO_SANDBOX=1`) because `make-disk-image` needs devices and an inner VM.
+
+The session store and its database remain writable by the container, so
+promotion is still an explicit trust decision: the host tier is for
+semi-trusted workloads, not adversarial ones. Promotion is explicit. Keeping
+the database in the same writable tree avoids the "path exists but is not
 registered" failure mode of a shared DB over a different store. The hardlink
 farm costs O(store paths) per container start; that is acceptable for the
 bootstrap/build tier.

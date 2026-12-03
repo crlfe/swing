@@ -555,6 +555,8 @@ struct SandboxStore {
     host_store: Option<PathBuf>,
     /// Guest tier: containers are unprivileged clients of the guest nix-daemon.
     guest: bool,
+    /// Host tier: run builds without Nix's sandbox (trusted image builds).
+    no_sandbox: bool,
     nix_bin: Option<String>,
     cacert: Option<String>,
 }
@@ -625,6 +627,10 @@ async fn create_container(
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .and_then(|dir| layout.container_path(&dir).ok());
     let cacert = layout.cacert().and_then(|p| layout.container_path(&p).ok());
+    let no_sandbox = spec
+        .env
+        .iter()
+        .any(|(key, value)| key == "SWING_NO_SANDBOX" && value == "1");
     let store = SandboxStore {
         session_root: session.root().to_path_buf(),
         host_store: if guest_store {
@@ -633,6 +639,7 @@ async fn create_container(
             None
         },
         guest: guest_store,
+        no_sandbox,
         nix_bin,
         cacert,
     };
@@ -877,8 +884,13 @@ fn spawn_bwrap(
             // enables the modern CLI. Untrusted clients cannot override
             // sandbox settings.
             "experimental-features = nix-command flakes\n"
-        } else {
+        } else if store.no_sandbox {
+            // Trusted image builds need devices (KVM) and an inner VM.
             "sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
+        } else {
+            // Single-user Nix creates a user namespace for the build, so the
+            // sandbox works inside bwrap even though bwrap dropped all caps.
+            "sandbox = true\nsandbox-fallback = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
         })
         .arg("--setenv")
         .arg("SWING_CONTROL_SOCK")
