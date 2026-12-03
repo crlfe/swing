@@ -42,10 +42,11 @@ or network access and for bootstrapping.
 | **Executor** | Per-container process, PID 1 inside bwrap. Serves filesystem, exec, and PTY requests. |
 | **Container** | One bwrap sandbox plus its executor. |
 | **Tier** | Isolation level: `container` (shared host kernel) or `vm+container`. |
-| **Store** | The Swing-managed Nix store, mounted at `/nix` inside containers. |
-| **Base** | The authoritative read-only portion of the store. |
-| **Overlay** | A per-container writable layer over base. |
-| **Promotion** | Copying paths from an overlay into base, with policy checks. |
+| **Store** | The Swing-managed Nix store. Host-tier containers get a session store; guest-tier containers get the guest store read-only. |
+| **Base** | The authoritative read-only portion of the host store. |
+| **Session store** | A per-container hardlink tree over base, used on the host tier. |
+| **Promotion** | Copying paths from a session store into base, with policy checks. |
+| **Guest daemon** | The VM's `nix-daemon`, which owns the guest store and runs sandboxed builds. |
 | **Image** | A NixOS qcow2 in the store, identified by its store path. |
 
 ## 4. Threat model and isolation tiers
@@ -67,8 +68,13 @@ Rules:
 
 - The container tier is for the human developer, semi-trusted workloads that
   need network or devices (Nix downloads, GPU inference), and bootstrapping.
+  It uses a private hardlink session store and local Nix (`sandbox = false`);
+  the container is the only boundary, and promotion is explicit.
 - Any adversarial agent or untrusted project runs `vm+container`. The supervisor
   enforces this from the tier field; the UI displays the tier of every session.
+- In the VM tier the guest `nix-daemon` owns the store, database, and log and
+  runs sandboxed builds. Containers are unprivileged (uid 1000) daemon clients
+  with a read-only store; they cannot write the store or forge build metadata.
 - The VM has no NIC. All traffic crosses the virtio-serial channel to the host.
 - Secrets (model API keys, etc.) live only on the host side of that channel.
 
@@ -237,33 +243,40 @@ keep their baked-in `/nix/store/...` prefixes; no rewriting.
 
 ### 6.2 Layers
 
-Each container gets a private session tree at `run/<id>/nix`, bound at `/nix`.
-It is materialized from base when the container starts:
+The two tiers use different store models.
+
+**Host tier (semi-trusted).** Each container gets a private session tree at
+`run/<id>/nix`, bound at `/nix`, materialized from base at container start:
 
 - `store/`: hardlinks of every base store path. Store paths are immutable, so
   sharing inodes is safe.
 - `var/`: a real copy of the base database, logs, profiles, and GC roots,
   because Nix mutates these in place.
 
-The session is discarded on teardown. Keeping store and database in the same
-writable tree avoids the "path exists but is not registered" failure mode of a
-shared DB over a different store.
+The session is discarded on teardown. Nix runs in single-user mode with
+`sandbox = false`; bwrap is the boundary. Promotion is explicit. Keeping the
+database in the same writable tree avoids the "path exists but is not
+registered" failure mode of a shared DB over a different store. The hardlink
+farm costs O(store paths) per container start; that is acceptable for the
+bootstrap/build tier.
 
-This is a deliberate P1 implementation choice. Overlayfs inside the sandbox is
-not available: bwrap drops all capabilities before exec, bwrap 0.9 has no
-`--overlay`, and `/dev/fuse` is not present in the target environments. An
-overlay-backed session store is a later optimization for large stores; the
-hardlink farm costs O(store paths) per container start.
+**Guest tier (adversarial).** The guest's `nix-daemon` owns `/nix/store`, the
+database, and the log. Containers run as the unprivileged `swing` user (uid
+1000), mount `/nix/store` read-only, and bind the daemon socket read-only. The
+client uses `NIX_REMOTE=daemon`.
 
-Nix configuration inside containers:
+- The daemon runs with `sandbox = true`, `trusted-users = [ "root" ]`, and
+  `allowed-users = [ "*" ]`. The container's uid makes it an untrusted client;
+  it cannot disable the sandbox or write the store/DB/log.
+- Builds execute in the daemon's sandbox on the guest, where root and kernel
+  namespaces are available. This is the Nix sandbox that cannot run inside
+  bwrap.
+- The store is shared by containers in the same VM. Outputs are content
+  addressed; use separate VMs for trust or confidentiality boundaries.
+- There is no per-container store and no promotion in the guest; the guest
+  store is ephemeral with the VM.
 
-- Single-user mode (no daemon, no `nixbld` users).
-- `sandbox = false`. bwrap is the sandbox; nested Nix sandboxing in a user
-  namespace is unreliable.
-- `SSL_CERT_FILE` points at a cacert in the store.
-- `NIX_CONF_DIR`, `NIX_STATE_DIR`, `NIX_LOG_DIR` point inside the overlay.
-
-### 6.3 Bootstrap
+### 6.3 Bootstrap### 6.3 Bootstrap
 
 `swing bootstrap`:
 
@@ -283,7 +296,8 @@ skips the download.
 
 ### 6.4 Promotion
 
-Promotion moves paths from a container's session store into base.
+Promotion applies to the host tier, where a container has its own session
+store. Guest-tier builds are done by the daemon and are not promoted.
 
 1. The caller sends `Promote { container, paths }` to the supervisor.
 2. Validation:

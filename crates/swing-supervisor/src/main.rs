@@ -553,6 +553,8 @@ struct SandboxStore {
     session_root: PathBuf,
     /// When set, the guest's own read-only store is bound instead of the session.
     host_store: Option<PathBuf>,
+    /// Guest tier: containers are unprivileged clients of the guest nix-daemon.
+    guest: bool,
     nix_bin: Option<String>,
     cacert: Option<String>,
 }
@@ -630,9 +632,17 @@ async fn create_container(
         } else {
             None
         },
+        guest: guest_store,
         nix_bin,
         cacert,
     };
+
+    // The guest containers run as the unprivileged `swing` user so the Nix
+    // daemon sees an untrusted client, not root.
+    if guest_store {
+        chown_recursive(&workspace, 1000, 1000);
+        chown_recursive(&runtime_dir, 1000, 1000);
+    }
 
     let rootfs = spec
         .rootfs
@@ -806,6 +816,14 @@ fn spawn_bwrap(
     match &store.host_store {
         Some(host) => {
             cmd.arg("--ro-bind").arg(host).arg("/nix/store");
+            // The daemon socket must be bound directly; a socket seen through
+            // an overlay or a copied store does not accept connections.
+            let daemon_socket = Path::new("/nix/var/nix/daemon-socket");
+            if daemon_socket.exists() {
+                cmd.arg("--ro-bind")
+                    .arg(daemon_socket)
+                    .arg("/nix/var/nix/daemon-socket");
+            }
         }
         None => {
             cmd.arg("--bind").arg(&store.session_root).arg("/nix");
@@ -854,13 +872,24 @@ fn spawn_bwrap(
         .arg("/tmp")
         .arg("--setenv")
         .arg("NIX_CONFIG")
-        .arg("sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n")
+        .arg(if store.guest {
+            // The daemon owns the sandbox and the store; the client only
+            // enables the modern CLI. Untrusted clients cannot override
+            // sandbox settings.
+            "experimental-features = nix-command flakes\n"
+        } else {
+            "sandbox = false\nexperimental-features = nix-command flakes\nbuild-users-group =\nsystem-features = kvm nixos-test benchmark big-parallel\n"
+        })
         .arg("--setenv")
         .arg("SWING_CONTROL_SOCK")
         .arg("/run/swing/control.sock")
         .arg("--setenv")
         .arg("SWING_WORKSPACE")
         .arg("/workspace");
+
+    if store.guest {
+        cmd.arg("--setenv").arg("NIX_REMOTE").arg("daemon");
+    }
 
     if let Some(cacert) = &store.cacert {
         cmd.arg("--setenv")
@@ -873,8 +902,25 @@ fn spawn_bwrap(
 
     cmd.arg("--").arg("/run/swing/bin/swing-executor");
 
+    if store.guest {
+        // Run bwrap itself as the unprivileged user. If we ran bwrap as root
+        // and dropped privileges inside, the daemon would see root as the
+        // peer and treat the container as a trusted client.
+        cmd.uid(1000).gid(1000);
+    }
+
     let child = cmd.kill_on_drop(true).spawn().context("starting bwrap")?;
     Ok(child)
+}
+
+fn chown_recursive(path: &Path, uid: u32, gid: u32) {
+    use std::os::unix::fs::lchown;
+    let _ = lchown(path, Some(uid), Some(gid));
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            chown_recursive(&entry.path(), uid, gid);
+        }
+    }
 }
 
 fn helper(layout: &Layout) -> Command {

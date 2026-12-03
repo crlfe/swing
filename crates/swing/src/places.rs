@@ -293,7 +293,7 @@ let
   system = import (nixpkgs + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
     modules = [
-      ({ pkgs, modulesPath, ... }: {
+      ({ lib, pkgs, modulesPath, ... }: {
         imports = [ (modulesPath + "/profiles/qemu-guest.nix") ];
         system.stateVersion = "25.11";
         networking.hostName = "swing";
@@ -303,9 +303,32 @@ let
         environment.systemPackages = with pkgs; [
           bashInteractive coreutils findutils gnugrep gnused bubblewrap swing nix
         ];
+
+        # The daemon owns the store, database, and log, and performs the
+        # sandboxed builds. Containers are unprivileged clients.
+        nix.settings = {
+          sandbox = true;
+          trusted-users = [ "root" ];
+          allowed-users = [ "*" ];
+          experimental-features = [ "nix-command" "flakes" ];
+          substituters = lib.mkForce [ ];
+          connect-timeout = 5;
+        };
+        security.allowUserNamespaces = true;
+        security.unprivilegedUsernsClone = true;
+
+        users.groups.swing = { gid = 1000; };
+        users.users.swing = {
+          isNormalUser = true;
+          uid = 1000;
+          group = "swing";
+        };
+
         systemd.services.swing-supervisor = {
           description = "Swing supervisor";
           wantedBy = [ "multi-user.target" ];
+          after = [ "nix-daemon.service" ];
+          wants = [ "nix-daemon.service" ];
           serviceConfig = {
             ExecStart = "${swing}/bin/swing-supervisor --serial /dev/virtio-ports/swing.control --executor ${swing}/bin/swing-executor --data-dir /var/lib/swing";
             Restart = "always";

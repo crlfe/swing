@@ -85,17 +85,26 @@ containers. The host does not need Nix installed.
    pinned official Nix binary tarball, verifies its SHA-256, extracts it into
    the base store, and registers the store database inside a bwrap helper.
 2. Create a container with unrestricted network to fetch or build packages.
-   Each container gets a private session store: base paths are hardlinked and
-   the database is copied, so writes never touch base.
+   Host-tier containers get a private session store: base paths are hardlinked
+   and the database is copied, so writes never touch base. Guest-tier
+   containers use the VM's daemon instead (see below).
 3. Promote a path with `POST /api/containers/:id/promote` (or the UI). The
    supervisor exports it from the session and imports it into base, rejecting
    any attempt to replace an existing base path.
 4. Offline containers then see the promoted path.
 
-The session store is a hardlink farm rather than an overlayfs mount: bwrap
-drops capabilities before exec, so the sandbox cannot mount an overlay itself.
-Store paths are immutable, so this is safe; the tradeoff is O(paths) work per
-container start.
+The host-tier session store is a hardlink farm. Store paths are immutable, so
+this is safe; the tradeoff is O(paths) work per container start.
+
+## Guest builds
+
+In the VM tier the guest's `nix-daemon` owns `/nix/store`, the database, and the
+log, and performs the sandboxed builds. Containers run as uid 1000, see
+`/nix/store` read-only, bind the daemon socket, and use `NIX_REMOTE=daemon`.
+They cannot write the store or the database, and untrusted clients cannot
+disable the sandbox. The daemon's sandbox has no network and does not see the
+container's workspace. The guest store is shared by containers in the VM, so
+use separate VMs for trust or confidentiality boundaries.
 
 ## VM places
 
@@ -133,6 +142,7 @@ cargo test          # unit tests: protocol framing, path safety, filesystem API
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m2-smoke.sh  # boot a VM and use it
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m3-smoke.sh  # two containers, isolation
 SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/m4-redteam.sh  # hardening checks
+SWING_IMAGE=/path/to/nixos.qcow2 ./scripts/daemon-smoke.sh  # guest daemon builds
 ```
 
 `smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
