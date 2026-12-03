@@ -35,10 +35,25 @@ place; the image carries the matching supervisor and executor.
 - [x] Pin opencode 2.4.1 and install it in the guest image.
 - [x] Start `opencode --standalone` over the existing PTY from the web app.
 
-### P2.2 — decisions before wiring credentials
+### P2.2 — model proxy and credentials
 
-- Model-proxy transport: HTTP endpoint shape, streaming, retries, and how the
-  API key is injected without exposing it to the container.
+Provider decision: **OpenCode Go**, model `opencode-go/deepseek-v4.1-flash`.
+
+- Endpoint: `https://opencode.ai/inference/go/openai/v1`
+  (OpenAI-compatible chat completions).
+- Auth: `Authorization: Bearer <Go API key>`; source it from a host env var,
+  not from the container.
+- Required routing header: `x-opencode-session` with a stable per-conversation
+  ID. Missing it returns `400 MissingSessionID`.
+- Preserve SSE streaming and the `reasoning_content` field.
+- Send an identifying `User-Agent`, for example
+  `swing/0.1.0 (+https://github.com/crlfe/swing)`, rather than a generic SDK
+  or HTTP-library name.
+
+Remaining decisions:
+
+- VM crossing: inherited-fd HTTP bridge (preferred; no NIC) or virtio-vsock.
+- Key source: dedicated `OPENCODE_API_KEY`/`SWING_GO_API_KEY` on the host.
 - Approval model: RPC shape, which actions require approval, and how diffs and
   commands are surfaced to the user.
 - Workspace mode: live share versus copy-and-diff for adversarial agents.
