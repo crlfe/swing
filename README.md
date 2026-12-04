@@ -238,6 +238,9 @@ The `/tmp` directories used by the smoke scripts are only ephemeral test state.
   [TODO.md](TODO.md).
 - The filesystem API resolves paths beneath the workspace root and rejects
   `..`, absolute paths, and symlink escapes.
+- `/api/audit` and `/api/events` may contain any sensitive data the container
+  or agent has had access to, including command arguments and filesystem
+  paths. Treat the audit stream as container data, not public metadata.
 - The HTTP control plane validates the token, sets a strict cookie, and binds
   only to loopback. Host/Origin validation and egress filtering are tracked in
   later milestones.

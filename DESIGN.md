@@ -443,9 +443,14 @@ http://swing.localhost:<port>/?token=<base64url>
 | `POST` | `/api/containers/:id/fs/rename` | Rename |
 | `DELETE` | `/api/containers/:id/fs?path=` | Remove |
 | `GET` | `/api/events` | SSE stream of events |
+| `GET` | `/api/audit` | Full in-memory event log |
 | `POST` | `/api/bootstrap` | Bootstrap the store |
 | `POST` | `/api/images` | Build the VM image |
 | `POST` | `/api/containers/:id/promote` | Promote paths from a container |
+
+`/api/audit` and the SSE stream may contain any sensitive data the container
+or agent has had access to, including command arguments, filesystem paths,
+and store paths. Treat them as sensitive container data.
 
 ### 8.3 Events
 
