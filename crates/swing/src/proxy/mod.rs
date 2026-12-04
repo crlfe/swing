@@ -1,9 +1,10 @@
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use futures::StreamExt;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request as HttpRequest, Response as HttpResponse, StatusCode};
@@ -15,55 +16,61 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-const PORT: u16 = 18080;
-const UPSTREAM: &str = "https://opencode.ai/inference/go/openai/v1";
-const MODEL: &str = "deepseek-v4.1-flash";
-const USER_AGENT: &str = concat!(
-    "swing/",
-    env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/crlfe/swing)"
-);
+pub mod model;
 
-/// Start a per-container loopback listener and serve the model proxy over the
-/// accepted streams. Returns once the listener is ready.
+const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+
+/// Shared settings for a host-side proxy exposed to a container.
+#[derive(Clone)]
+pub struct ProxyConfig {
+    pub port: u16,
+    pub upstream: Arc<str>,
+    pub model: Arc<str>,
+    pub api_key: Option<Arc<str>>,
+    pub user_agent: Arc<str>,
+}
+
+/// Start a per-container loopback listener and serve the proxy over accepted
+/// streams. Returns once the listener is ready.
 pub async fn start(
     client: Client,
     container: String,
-    key: Option<String>,
+    config: ProxyConfig,
 ) -> Result<JoinHandle<()>> {
     let mut listener = client
         .open_stream(&Request::ListenTcp {
             container: container.clone(),
-            port: PORT,
+            port: config.port,
         })
         .await
-        .context("opening the model listener")?;
+        .context("opening the proxy listener")?;
 
     loop {
         match listener.recv().await {
             Some(frame) if frame.kind == Kind::Resp => match frame.decode::<Response>() {
                 Ok(Response::Listening { port }) => {
-                    info!(container = %container, port, "model proxy listening");
+                    info!(container = %container, port, "proxy listening");
                     break;
                 }
                 Ok(other) => bail!("unexpected listener response {other:?}"),
                 Err(e) => return Err(e).context("decoding listener response"),
             },
             Some(frame) if frame.kind == Kind::Err => {
-                bail!("opening model listener failed: {}", frame_text(&frame));
+                bail!("opening proxy listener failed: {}", frame_text(&frame));
             }
             Some(_) => continue,
-            None => bail!("executor closed the model listener"),
+            None => bail!("executor closed the proxy listener"),
         }
     }
 
     let upstream = Upstream::builder()
-        .user_agent(USER_AGENT)
+        .user_agent(config.user_agent.as_ref())
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building the upstream HTTP client")?;
-    let session = uuid::Uuid::new_v4().to_string();
+    let session: Arc<str> = Arc::from(uuid::Uuid::new_v4().to_string());
     let listener_id = listener.id;
+    let config = Arc::new(config);
 
     Ok(tokio::spawn(async move {
         loop {
@@ -82,7 +89,7 @@ pub async fn start(
                     };
                     let client = client.clone();
                     let container = container.clone();
-                    let key = key.clone();
+                    let config = config.clone();
                     let upstream = upstream.clone();
                     let session = session.clone();
                     tokio::spawn(async move {
@@ -91,18 +98,18 @@ pub async fn start(
                             container,
                             listener_id,
                             notice.token,
-                            key,
+                            config,
                             upstream,
                             session,
                         )
                         .await
                         {
-                            warn!("model connection ended: {e:#}");
+                            warn!("proxy connection ended: {e:#}");
                         }
                     });
                 }
                 Kind::Err => {
-                    warn!(container = %container, "model listener error: {}", frame_text(&frame));
+                    warn!(container = %container, "proxy listener error: {}", frame_text(&frame));
                     break;
                 }
                 _ => {}
@@ -116,9 +123,9 @@ async fn accept(
     container: String,
     listener: u32,
     token: String,
-    key: Option<String>,
+    config: Arc<ProxyConfig>,
     upstream: Upstream,
-    session: String,
+    session: Arc<str>,
 ) -> Result<()> {
     let stream = client
         .open_stream(&Request::AcceptTcp {
@@ -133,7 +140,10 @@ async fn accept(
     let pump = tokio::spawn(pump(stream, proxy_side));
 
     let service = service_fn(move |request| {
-        proxy_request(request, upstream.clone(), key.clone(), session.clone())
+        let config = config.clone();
+        let upstream = upstream.clone();
+        let session = session.clone();
+        async move { Ok::<_, Infallible>(proxy_request(request, config, upstream, session).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(http_side), service)
@@ -172,7 +182,7 @@ async fn pump(mut stream: swing_channel::Stream, io: DuplexStream) {
                         }
                     }
                     Some(frame) if frame.kind == Kind::Err => {
-                        warn!("model stream error: {}", frame_text(&frame));
+                        warn!("proxy stream error: {}", frame_text(&frame));
                         break;
                     }
                     Some(_) => {}
@@ -187,87 +197,90 @@ async fn pump(mut stream: swing_channel::Stream, io: DuplexStream) {
 
 async fn proxy_request(
     request: HttpRequest<Incoming>,
+    config: Arc<ProxyConfig>,
     upstream: Upstream,
-    key: Option<String>,
-    session: String,
-) -> Result<HttpResponse<Body>, Infallible> {
-    match proxy_request_inner(request, upstream, key, session).await {
-        Ok(response) => Ok(response),
+    session: Arc<str>,
+) -> HttpResponse<Body> {
+    match proxy_request_inner(request, config, upstream, session).await {
+        Ok(response) => response,
         Err(e) => {
-            warn!("model proxy request failed: {e:#}");
-            let body = serde_json::json!({ "error": format!("{e:#}") }).to_string();
-            Ok(HttpResponse::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap())
+            warn!("proxy request failed: {e:#}");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("upstream request failed: {e:#}"),
+            )
         }
     }
 }
 
 async fn proxy_request_inner(
     request: HttpRequest<Incoming>,
+    config: Arc<ProxyConfig>,
     upstream: Upstream,
-    key: Option<String>,
-    session: String,
+    session: Arc<str>,
 ) -> Result<HttpResponse<Body>> {
-    let Some(key) = key else {
-        return Ok(HttpResponse::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"error":"OPENCODE_API_KEY is not set on the host"}"#,
-            ))?);
+    let Some(key) = &config.api_key else {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OPENCODE_API_KEY is not set on the host",
+        ));
     };
 
-    let method = request.method().clone();
-    if method != hyper::Method::POST {
+    if request.method() != hyper::Method::POST {
         return Ok(error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed",
         ));
     }
-    let Some(path) = upstream_path(request.uri().path()) else {
+    let Some(path) = model::upstream_path(request.uri().path()) else {
         return Ok(error_response(
             StatusCode::NOT_FOUND,
             "unsupported model path",
         ));
     };
-    let url = format!("{UPSTREAM}{path}");
+    let url = format!("{}{}", config.upstream, path);
 
     let (parts, body) = request.into_parts();
-    let body = body
-        .collect()
-        .await
-        .context("reading model request")?
-        .to_bytes();
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&body).context("model request was not JSON")?;
-    json["model"] = serde_json::Value::String(MODEL.into());
-    let body = serde_json::to_vec(&json).context("encoding model request")?;
+    let body = match Limited::new(body, MAX_REQUEST_BODY).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => {
+            return Ok(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ))
+        }
+    };
+    let body = match model::rewrite_body(&body, &config.model) {
+        Ok(body) => body,
+        Err(e) => {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid model request: {e}"),
+            ))
+        }
+    };
 
     let mut out = upstream
         .request(reqwest::Method::POST, &url)
         .header("authorization", format!("Bearer {key}"))
-        .header("user-agent", USER_AGENT)
-        .header("x-opencode-session", &session);
+        .header("user-agent", config.user_agent.as_ref())
+        .header("x-opencode-session", session.as_ref());
     if let Some(content_type) = parts.headers.get("content-type") {
         out = out.header("content-type", content_type);
     }
     if let Some(accept) = parts.headers.get("accept") {
         out = out.header("accept", accept);
     }
-    let response = out.body(body).send().await.context("calling OpenCode Go")?;
+    let response = out.body(body).send().await.context("calling upstream")?;
 
     let status = response.status();
     let headers = response.headers().clone();
     let mut builder = HttpResponse::builder().status(status);
     for (name, value) in headers.iter() {
-        if name == "content-length"
-            || name == "transfer-encoding"
-            || name == "connection"
-            || name == "content-encoding"
-        {
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "content-encoding"
+        ) {
             continue;
         }
         builder = builder.header(name, value);
@@ -276,10 +289,6 @@ async fn proxy_request_inner(
         .bytes_stream()
         .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string())));
     Ok(builder.body(Body::from_stream(stream))?)
-}
-
-fn upstream_path(path: &str) -> Option<&'static str> {
-    (path == "/v1/chat/completions").then_some("/chat/completions")
 }
 
 fn error_response(status: StatusCode, message: &str) -> HttpResponse<Body> {
@@ -296,19 +305,4 @@ fn frame_text(frame: &swing_core::Frame) -> String {
         .decode::<swing_core::ErrorBody>()
         .map(|e| format!("{}: {}", e.code, e.message))
         .unwrap_or_else(|_| format!("{:?}", frame.kind))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_forwards_chat_completions() {
-        assert_eq!(
-            upstream_path("/v1/chat/completions"),
-            Some("/chat/completions")
-        );
-        assert_eq!(upstream_path("/v1/models"), None);
-        assert_eq!(upstream_path("/v1/../usage"), None);
-    }
 }

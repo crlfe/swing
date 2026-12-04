@@ -1,5 +1,5 @@
-mod model_proxy;
 mod places;
+mod proxy;
 mod server;
 mod supervisor_client;
 

@@ -411,8 +411,8 @@ async fn create_container(
                 .await
                 .insert(info.id.clone(), place.clone());
             if info.tier == Tier::VmContainer {
-                let key = std::env::var("OPENCODE_API_KEY").ok();
-                match crate::model_proxy::start(client.clone(), info.id.clone(), key).await {
+                let config = crate::proxy::model::config(std::env::var("OPENCODE_API_KEY").ok());
+                match crate::proxy::start(client.clone(), info.id.clone(), config).await {
                     Ok(handle) => {
                         state
                             .model_proxies
