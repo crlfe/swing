@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const GUEST_TARGET: &str = "x86_64-unknown-linux-gnu";
-
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest
@@ -84,74 +82,23 @@ fn watch_tree(path: &Path, root: &Path) {
 }
 
 fn build_guest(root: &Path, target_dir: &Path, profile_dir: &Path) {
-    // Keep the guest build in its own target directory. Building underneath
-    // `target/` can contend on Cargo's target-directory lock while the parent
-    // build holds it.
-    let guest_target = root.join(".guest-target");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    if !flags.is_empty() {
-        flags.push(' ');
-    }
-    flags.push_str("-C target-feature=+crt-static");
-
+    let script = root.join("scripts").join("build-guest-bin.sh");
+    let out_dirs = format!(
+        "{}:{}",
+        target_dir.join("release").join("guest").display(),
+        profile_dir.join("guest").display()
+    );
     eprintln!("building static guest tools");
-    let status = Command::new(cargo)
+    let status = Command::new("bash")
+        .arg(&script)
         .current_dir(root)
-        // Cargo exports its own encoded rustflags to build scripts. Letting
-        // that win would silently drop +crt-static from the child build.
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_BUILD_RUSTFLAGS")
-        .env("RUSTFLAGS", flags)
-        .args([
-            "build",
-            "--release",
-            "--target",
-            GUEST_TARGET,
-            "--target-dir",
-            guest_target.to_str().unwrap(),
-            "-p",
-            "swing-supervisor",
-            "-p",
-            "swing-executor",
-        ])
+        .env("PROFILE", "release")
+        .env("CARGO_TARGET_DIR", root.join(".guest-target"))
+        .env("SWING_GUEST_OUT_DIRS", out_dirs)
         .status()
-        .expect("running cargo for the guest tools");
+        .unwrap_or_else(|e| panic!("running {}: {e}", script.display()));
     if !status.success() {
-        panic!("guest tools failed to build; is the {GUEST_TARGET} target installed?");
-    }
-
-    let built = guest_target.join(GUEST_TARGET).join("release");
-    for guest_dir in [
-        target_dir.join("release").join("guest"),
-        profile_dir.join("guest"),
-    ] {
-        if let Err(e) = std::fs::create_dir_all(&guest_dir) {
-            panic!("creating {}: {e}", guest_dir.display());
-        }
-        for name in ["swing-supervisor", "swing-executor"] {
-            let from = built.join(name);
-            let to = guest_dir.join(name);
-            install(&from, &to);
-        }
-    }
-}
-
-fn install(from: &Path, to: &Path) {
-    // Replace atomically: a running supervisor may still hold the old inode.
-    let tmp = to.with_extension(format!("tmp-{}", std::process::id()));
-    if let Err(e) = std::fs::copy(from, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        panic!("copying {} to {}: {e}", from.display(), tmp.display());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-    }
-    if let Err(e) = std::fs::rename(&tmp, to) {
-        let _ = std::fs::remove_file(&tmp);
-        panic!("installing {}: {e}", to.display());
+        panic!("guest tools failed to build");
     }
 }
 
