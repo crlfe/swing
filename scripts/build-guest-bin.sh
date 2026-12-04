@@ -24,7 +24,16 @@ fi
 # Cargo exports these to build scripts. They would override the explicit
 # static flag and silently produce dynamically linked guest binaries.
 unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" \
+
+# Keep the build host's user and directory layout out of the binaries that end
+# up in the guest image.
+REMAP_ROOT="${SWING_REMAP_ROOT:-/build}"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME:-}/.cargo}"
+RUSTUP_HOME_DIR="${RUSTUP_HOME:-${HOME:-}/.rustup}"
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static \
+  --remap-path-prefix=$ROOT=$REMAP_ROOT \
+  --remap-path-prefix=$CARGO_HOME_DIR=/cargo \
+  --remap-path-prefix=$RUSTUP_HOME_DIR=/rustup" \
   "$CARGO_BIN" build $BUILD_FLAGS --target "$TARGET" --target-dir "$TARGET_DIR" \
     -p swing-supervisor -p swing-executor
 

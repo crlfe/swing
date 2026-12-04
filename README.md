@@ -53,6 +53,11 @@ cargo build
 (cd web && pnpm install && pnpm build)
 ```
 
+For release artifacts, use `./scripts/build-release.sh` instead of
+`cargo build --release`. It remaps the build host's paths out of the host and
+guest binaries, so distributed executables and the VM image do not reveal the
+build user or workspace layout.
+
 ## Run
 
 ```sh

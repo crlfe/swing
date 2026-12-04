@@ -130,10 +130,21 @@ fn web_dist_of() -> PathBuf {
     if let Ok(p) = std::env::var("SWING_WEB_DIST") {
         return PathBuf::from(p);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../web/dist")
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("web/dist"))
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        for candidate in [
+            dir.join("web"),
+            dir.join("../../web/dist"),
+            dir.join("../share/swing/web"),
+        ] {
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("web/dist")
 }
 
 async fn fallback_html() -> impl IntoResponse {
