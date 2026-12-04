@@ -167,6 +167,7 @@ pub fn build_router(state: AppState) -> Router {
             get(list_containers).post(create_container),
         )
         .route("/api/containers/{id}", delete(destroy_container))
+        .route("/api/containers/{id}/agent", post(start_agent))
         .route("/api/containers/{id}/exec", post(exec))
         .route("/api/containers/{id}/exec/ws", get(exec_ws))
         .route("/api/containers/{id}/fs", get(fs_list).delete(fs_remove))
@@ -594,21 +595,6 @@ async fn create_container(
                 .lock()
                 .await
                 .insert(info.id.clone(), place.clone());
-            if info.tier == Tier::VmContainer {
-                let config = crate::proxy::model::config(std::env::var("OPENCODE_API_KEY").ok());
-                match crate::proxy::start(client.clone(), info.id.clone(), config).await {
-                    Ok(handle) => {
-                        state
-                            .model_proxies
-                            .lock()
-                            .await
-                            .insert(info.id.clone(), handle);
-                    }
-                    Err(e) => {
-                        tracing::warn!(container = %info.id, "model proxy failed to start: {e:#}");
-                    }
-                }
-            }
             if !info.internal {
                 emit(
                     &state,
@@ -627,6 +613,35 @@ async fn create_container(
             format!("unexpected response {other:?}"),
         )),
     }
+}
+
+async fn start_agent(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let place = container_place(&state, &id).await?;
+    if place_tier(&state, &place).await? != Tier::VmContainer {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "the agent proxy is only available in VM containers",
+        ));
+    }
+
+    let mut proxies = state.model_proxies.lock().await;
+    if let Some(handle) = proxies.get(&id) {
+        if !handle.is_finished() {
+            return Ok(Json(json!({ "ok": true })));
+        }
+        proxies.remove(&id);
+    }
+
+    let client = place_client(&state, &place).await?;
+    let config = crate::proxy::model::config(std::env::var("OPENCODE_API_KEY").ok());
+    let handle = crate::proxy::start(client, id.clone(), config)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    proxies.insert(id, handle);
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn destroy_container(

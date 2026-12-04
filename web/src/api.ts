@@ -96,6 +96,12 @@ export async function buildImage(): Promise<string> {
   return body.image;
 }
 
+export async function startAgent(id: string): Promise<void> {
+  await check(
+    await fetch(`/api/containers/${id}/agent`, { method: "POST" }),
+  );
+}
+
 export async function destroyContainer(id: string): Promise<void> {
   await check(await fetch(`/api/containers/${id}`, { method: "DELETE" }));
 }

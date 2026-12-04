@@ -23,6 +23,7 @@ import {
   readFile,
   removePath,
   runCommand,
+  startAgent,
   storeStatus,
   tierLabel,
   writeFile,
@@ -441,6 +442,7 @@ function PtyTerminal({ id, agent }: { id: string; agent: boolean }) {
   const wsRef = useRef<WebSocket | null>(null);
   const [command, setCommand] = useState("bash -l");
   const [status, setStatus] = useState("disconnected");
+  const [startingAgent, setStartingAgent] = useState(false);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -547,6 +549,24 @@ function PtyTerminal({ id, agent }: { id: string; agent: boolean }) {
     wsRef.current?.close();
     wsRef.current = null;
     setStatus("disconnected");
+  }
+
+  async function startAgentSession() {
+    const term = termRef.current;
+    if (!term) return;
+    setStartingAgent(true);
+    try {
+      await startAgent(id);
+      const agentCommand =
+        "XDG_CONFIG_HOME=/etc SWING_MODEL_TOKEN=swing-proxy opencode --standalone";
+      setCommand(agentCommand);
+      connect(agentCommand);
+    } catch (e) {
+      term.write(`\r\n[error] ${e}\r\n`);
+      setStatus("error");
+    } finally {
+      setStartingAgent(false);
+    }
   }
 
   return (

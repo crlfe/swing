@@ -5,9 +5,9 @@ Next work, pending cleanups, and longer-term direction. Design details live in
 
 ## Alpha readiness
 
-- [ ] Validate `Host` and browser `Origin` on HTTP requests, including
+- [x] Validate `Host` and browser `Origin` on HTTP requests, including
       WebSocket upgrades, and add baseline security response headers.
-- [ ] Start the inference proxy only when the user clicks **Agent**, not for
+- [x] Start the inference proxy only when the user clicks **Agent**, not for
       every VM container at creation time.
 - [ ] Share in-container HTTP servers as subdomains under `swing.localhost`.
       Define the wildcard/host-validation model and its security implications
