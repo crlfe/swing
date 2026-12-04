@@ -45,8 +45,8 @@ pub async fn run(
     }
 
     let cwd = match req.cwd.as_deref() {
-        Some(p) if !p.is_empty() => root.dir(p).await.map_err(|e| anyhow::anyhow!("{e}"))?,
-        _ => root.root().to_path_buf(),
+        Some(p) if !p.is_empty() => Some(root.dir_fd(p).map_err(|e| anyhow::anyhow!("{e}"))?),
+        _ => Some(root.dir_fd("").map_err(|e| anyhow::anyhow!("{e}"))?),
     };
 
     let home = root.root().to_path_buf();
@@ -57,15 +57,27 @@ pub async fn run(
     }
 }
 
-fn prepare(req: &ExecRequest, cwd: PathBuf, home: &Path, pty: bool) -> Command {
+fn prepare(req: &ExecRequest, cwd: Option<OwnedFd>, home: &Path, pty: bool) -> Command {
     let mut cmd = Command::new(&req.argv[0]);
     cmd.args(&req.argv[1..])
-        .current_dir(cwd)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(if pty { Stdio::null() } else { Stdio::piped() })
         .stderr(if pty { Stdio::null() } else { Stdio::piped() })
         .kill_on_drop(true);
+
+    // Enter the working directory by descriptor so a concurrent rename or
+    // symlink swap cannot redirect the child outside the workspace.
+    if let Some(cwd) = cwd {
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(cwd.as_raw_fd()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 
     // Inherit the container's curated environment (set by bwrap), then apply
     // per-request overrides.
@@ -107,7 +119,7 @@ fn prepare(req: &ExecRequest, cwd: PathBuf, home: &Path, pty: bool) -> Command {
 
 async fn run_piped(
     req: ExecRequest,
-    cwd: PathBuf,
+    cwd: Option<OwnedFd>,
     home: PathBuf,
     tx: mpsc::Sender<Frame>,
     stream: u32,
@@ -151,7 +163,7 @@ async fn run_piped(
 
 async fn run_pty(
     req: ExecRequest,
-    cwd: PathBuf,
+    cwd: Option<OwnedFd>,
     home: PathBuf,
     tx: mpsc::Sender<Frame>,
     stream: u32,

@@ -76,14 +76,10 @@ impl SafeRoot {
         &self.root
     }
 
-    /// Resolve an existing directory, for use as a working directory.
-    pub async fn dir(&self, path: &str) -> Result<PathBuf> {
-        let p = self.resolve(path).await?;
-        let meta = tokio::fs::metadata(&p).await?;
-        if !meta.is_dir() {
-            return Err(FsError::Invalid("not a directory".into()));
-        }
-        Ok(p)
+    /// Open an existing directory beneath the root for use with `fchdir`.
+    pub fn dir_fd(&self, path: &str) -> Result<OwnedFd> {
+        let rel = self.relative(path)?;
+        self.open_dir_beneath(&rel)
     }
 
     /// Normalize a client path into a purely relative path.
@@ -100,18 +96,6 @@ impl SafeRoot {
             }
         }
         Ok(clean)
-    }
-
-    /// Kept for `dir()`; filesystem operations below never resolve a path and
-    /// then use it again, so they are not subject to this check/use race.
-    async fn resolve(&self, path: &str) -> Result<PathBuf> {
-        let rel = self.relative(path)?;
-        let joined = self.root.join(rel);
-        let canon = tokio::fs::canonicalize(&joined).await?;
-        if !canon.starts_with(&self.root) {
-            return Err(FsError::Escape);
-        }
-        Ok(canon)
     }
 
     fn open_beneath(&self, rel: &Path, flags: OFlags, mode: Mode) -> Result<OwnedFd> {
