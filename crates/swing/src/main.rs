@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use swing_core::{paths, Event};
+use swing_core::{paths, Event, VERSION};
 use tracing::info;
 
 use places::Place;
@@ -95,25 +95,7 @@ async fn main() -> Result<()> {
 
     let supervisor_bin = std::env::var("SWING_SUPERVISOR_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("."));
-            // `cargo run -p swing` builds the swing package, not the sibling
-            // supervisor package. build.rs drops the static guest tools beside
-            // the binary; they are host-compatible and can serve as the host
-            // supervisor/executor too.
-            for candidate in [
-                dir.join("swing-supervisor"),
-                dir.join("guest").join("swing-supervisor"),
-            ] {
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-            dir.join("swing-supervisor")
-        });
+        .unwrap_or_else(|_| host_supervisor_bin());
 
     let (client_stream, child_stream) =
         tokio::net::UnixStream::pair().context("creating the supervisor channel")?;
@@ -137,6 +119,11 @@ async fn main() -> Result<()> {
     if guest_bin_dir.is_none() {
         tracing::warn!("guest binaries not found; VM image builds will fail");
     }
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
+        .await
+        .context("binding the local HTTP server")?;
+    let addr = listener.local_addr()?;
+
     let state = AppState {
         token: token.clone(),
         events,
@@ -146,14 +133,11 @@ async fn main() -> Result<()> {
         places: Default::default(),
         containers: Default::default(),
         model_proxies: Default::default(),
+        shares: Default::default(),
+        port: addr.port(),
         guest_bin_dir,
     };
     state.places.lock().await.push(host);
-
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
-        .await
-        .context("binding the local HTTP server")?;
-    let addr = listener.local_addr()?;
     let url = format!("http://swing.localhost:{}/?token={}", addr.port(), token);
 
     server::emit(
@@ -180,6 +164,35 @@ async fn main() -> Result<()> {
     let _ = supervisor.kill().await;
     let _ = supervisor.wait().await;
     Ok(())
+}
+
+fn host_supervisor_bin() -> PathBuf {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let candidates = [
+        dir.join("swing-supervisor"),
+        dir.join("guest").join("swing-supervisor"),
+    ];
+    for candidate in &candidates {
+        if candidate.is_file() && supervisor_version(candidate) == Some(VERSION) {
+            return candidate.clone();
+        }
+    }
+    // Let startup fail with the most specific missing/incompatible path.
+    candidates[0].clone()
+}
+
+fn supervisor_version(bin: &Path) -> Option<u16> {
+    let output = std::process::Command::new(bin)
+        .arg("--protocol-version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
 
 async fn shutdown_signal() {

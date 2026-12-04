@@ -45,7 +45,17 @@ pub struct AppState {
     pub places: Arc<Mutex<Vec<Place>>>,
     pub containers: Arc<Mutex<HashMap<String, String>>>,
     pub model_proxies: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub shares: Arc<Mutex<HashMap<String, AppShare>>>,
+    pub port: u16,
     pub guest_bin_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppShare {
+    pub host: String,
+    pub container: String,
+    /// TCP port inside the container.
+    pub port: u16,
 }
 
 pub struct ApiError {
@@ -168,6 +178,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}", delete(destroy_container))
         .route("/api/containers/{id}/agent", post(start_agent))
+        .route("/api/containers/{id}/shares", post(create_share))
+        .route("/api/shares", get(list_shares))
+        .route("/api/shares/{host}", delete(delete_share))
         .route("/api/containers/{id}/exec", post(exec))
         .route("/api/containers/{id}/exec/ws", get(exec_ws))
         .route("/api/containers/{id}/fs", get(fs_list).delete(fs_remove))
@@ -195,6 +208,7 @@ pub fn build_router(state: AppState) -> Router {
 
     router
         .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(middleware::from_fn_with_state(state.clone(), host_dispatch))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -363,16 +377,19 @@ fn request_provenance_allowed(headers: &HeaderMap, enforce_fetch_site: bool) -> 
 
 async fn security_headers(req: HttpRequest, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
+    let is_control = host_allowed(req.headers());
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; \
-             style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; \
-             base-uri 'none'; frame-ancestors 'none'",
-        ),
-    );
+    if is_control {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; \
+                 style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; \
+                 base-uri 'none'; frame-ancestors 'none'",
+            ),
+        );
+    }
     headers.insert(
         HeaderName::from_static("referrer-policy"),
         HeaderValue::from_static("no-referrer"),
@@ -386,6 +403,106 @@ async fn security_headers(req: HttpRequest, next: Next) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::HOST)?.to_str().ok()?;
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        &value[..end + 2]
+    } else {
+        value.split(':').next().unwrap_or(value)
+    };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+async fn host_dispatch(State(state): State<AppState>, req: HttpRequest, next: Next) -> Response {
+    if host_allowed(req.headers()) {
+        return next.run(req).await;
+    }
+    let Some(host) = request_host(req.headers()) else {
+        return (StatusCode::MISDIRECTED_REQUEST, "missing Host header\n").into_response();
+    };
+    let share = state.shares.lock().await.get(&host).cloned();
+    match share {
+        Some(share) => app_proxy(share, req).await,
+        None => (StatusCode::MISDIRECTED_REQUEST, "unknown Host header\n").into_response(),
+    }
+}
+
+async fn app_proxy(_share: AppShare, _req: HttpRequest) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "shared app proxy is not implemented yet\n",
+    )
+        .into_response()
+}
+
+async fn create_share(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ShareRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.port == 0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "port must be between 1 and 65535",
+        ));
+    }
+    let place = container_place(&state, &id).await?;
+    let _ = place_client(&state, &place).await?;
+
+    let host = loop {
+        let label = uuid::Uuid::new_v4().simple().to_string();
+        let candidate = format!("app-{}.swing.localhost", &label[..12]);
+        if !state.shares.lock().await.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    let share = AppShare {
+        host: host.clone(),
+        container: id,
+        port: body.port,
+    };
+    state.shares.lock().await.insert(host.clone(), share);
+    Ok(Json(json!({
+        "host": host,
+        "port": body.port,
+        "url": format!("http://{host}:{}/", state.port),
+    })))
+}
+
+async fn list_shares(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
+    let shares = state.shares.lock().await;
+    Json(
+        shares
+            .values()
+            .map(|share| {
+                json!({
+                    "host": share.host,
+                    "container": share.container,
+                    "port": share.port,
+                    "url": format!("http://{}:{}/", share.host, state.port),
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn delete_share(
+    State(state): State<AppState>,
+    UrlPath(host): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let removed = state.shares.lock().await.remove(&host.to_ascii_lowercase());
+    match removed {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "no such share")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareRequest {
+    port: u16,
 }
 
 async fn auth(State(state): State<AppState>, req: HttpRequest, next: Next) -> Response {
@@ -658,6 +775,11 @@ async fn destroy_container(
     if let Some(handle) = state.model_proxies.lock().await.remove(&id) {
         handle.abort();
     }
+    state
+        .shares
+        .lock()
+        .await
+        .retain(|_, share| share.container != id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1324,5 +1446,22 @@ mod tests {
         assert_eq!(redacted[3], "--password=[redacted]");
         assert!(!redacted[4].contains("topsecret"));
         assert!(redacted[4].contains("[redacted]"));
+    }
+
+    #[test]
+    fn parses_request_hosts_for_dispatch() {
+        assert_eq!(
+            request_host(&headers(&[("host", "app-abc123.swing.localhost:3000")])).as_deref(),
+            Some("app-abc123.swing.localhost")
+        );
+        assert_eq!(
+            request_host(&headers(&[("host", "swing.localhost:3000")])).as_deref(),
+            Some("swing.localhost")
+        );
+        assert_eq!(
+            request_host(&headers(&[("host", "[::1]:3000")])).as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(request_host(&HeaderMap::new()), None);
     }
 }
