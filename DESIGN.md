@@ -421,7 +421,8 @@ http://swing.localhost:<port>/?token=<base64url>
   on state-changing requests. Requests with `Sec-Fetch-Site: cross-site` are
   rejected. No CORS headers are emitted.
 - `Referrer-Policy: no-referrer`; CSP allows only same-origin assets.
-- The token never enters JavaScript or `localStorage`.
+- The token never enters JavaScript or `localStorage`. It remains valid for
+  the lifetime of the server process; it is not a single-use credential.
 - The server refuses to start if the port is already bound.
 
 ### 8.2 Endpoints

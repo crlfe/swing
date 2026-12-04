@@ -7,7 +7,6 @@ use crate::types::ContainerStatus;
 pub enum Event {
     ServerStarted {
         version: String,
-        url: String,
     },
     BootstrapStarted,
     BootstrapFinished {

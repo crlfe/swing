@@ -59,9 +59,10 @@ cargo build
 target/debug/swing --port 0 --open
 ```
 
-The URL printed at startup contains a one-time access token. Opening it
-exchanges the token for an `HttpOnly; SameSite=Strict` cookie and redirects,
-so the token does not remain in the address bar. The server binds to
+The URL printed at startup contains an access token. Opening it exchanges the
+token for an `HttpOnly; SameSite=Strict` cookie and redirects, so the token
+does not remain in the address bar. The token remains valid for the lifetime
+of the server process. The server binds to
 `127.0.0.1`, but the printed URL uses `swing.localhost`; that keeps the session
 cookie isolated from other local servers on the same port.
 

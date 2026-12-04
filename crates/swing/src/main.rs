@@ -160,7 +160,6 @@ async fn main() -> Result<()> {
         &state,
         Event::ServerStarted {
             version: server::version().to_string(),
-            url: url.clone(),
         },
     )
     .await;
