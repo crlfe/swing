@@ -220,6 +220,16 @@ pub enum Response {
     StoreStatus(StoreStatus),
 }
 
+impl Response {
+    /// Some responses start a long-lived stream instead of completing it.
+    pub fn keeps_stream_open(&self) -> bool {
+        matches!(
+            self,
+            Response::ExecStarted { .. } | Response::Listening { .. }
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ErrorBody {
     pub code: String,

@@ -591,10 +591,10 @@ async fn proxy_stream(
 
         let terminal = match frame.kind {
             Kind::Err => true,
-            Kind::Resp => match frame.decode::<Response>() {
-                Ok(Response::ExecStarted { .. } | Response::Listening { .. }) => false,
-                _ => true,
-            },
+            Kind::Resp => frame
+                .decode::<Response>()
+                .map(|response| !response.keeps_stream_open())
+                .unwrap_or(true),
             _ => false,
         };
 

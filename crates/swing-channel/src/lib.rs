@@ -134,8 +134,14 @@ impl Client {
                     _ => break,
                 };
                 let id = frame.stream;
-                let terminal = frame.kind == Kind::Err
-                    || (frame.kind == Kind::Resp && !is_non_terminal_response(&frame));
+                let terminal = match frame.kind {
+                    Kind::Err => true,
+                    Kind::Resp => frame
+                        .decode::<Response>()
+                        .map(|response| !response.keeps_stream_open())
+                        .unwrap_or(true),
+                    _ => false,
+                };
                 let sender = pending_reader.lock().await.get(&id).cloned();
                 if let Some(sender) = sender {
                     // Backpressure, not frame dropping: a dropped ExecExit
@@ -209,13 +215,6 @@ impl Client {
             }
         }
     }
-}
-
-fn is_non_terminal_response(frame: &Frame) -> bool {
-    frame
-        .decode::<Response>()
-        .map(|r| matches!(r, Response::ExecStarted { .. } | Response::Listening { .. }))
-        .unwrap_or(false)
 }
 
 async fn handshake<S>(stream: &mut S) -> Result<()>
