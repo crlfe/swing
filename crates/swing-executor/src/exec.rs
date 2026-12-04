@@ -18,6 +18,14 @@ use crate::fs::SafeRoot;
 const READ_CHUNK: usize = 64 * 1024;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
+const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn timeout_deadline(timeout_ms: Option<u64>) -> Option<Instant> {
+    timeout_ms.map(|ms| {
+        let ms = ms.min(MAX_TIMEOUT_MS);
+        Instant::now() + Duration::from_millis(ms)
+    })
+}
 
 pub enum Input {
     Stdin(Vec<u8>),
@@ -199,9 +207,7 @@ async fn run_pty(
         tokio::spawn(async move { pty_pump(master, tx, stream).await })
     };
 
-    let deadline = req
-        .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_deadline(req.timeout_ms);
     let code = pty_loop(&mut child, &master, &mut input, deadline).await;
 
     if tokio::time::timeout(Duration::from_millis(500), &mut read_task)
@@ -220,7 +226,7 @@ async fn piped_loop(
     input: &mut mpsc::Receiver<Input>,
     timeout_ms: Option<u64>,
 ) -> Result<i32> {
-    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_deadline(timeout_ms);
     let timeout = async {
         match deadline {
             Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -452,5 +458,18 @@ async fn pump<R: AsyncRead + Unpin>(
             }
             Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_execution_deadlines() {
+        assert!(timeout_deadline(None).is_none());
+        assert!(timeout_deadline(Some(0)).is_some());
+        // A caller-supplied u64::MAX used to overflow Instant arithmetic.
+        assert!(timeout_deadline(Some(u64::MAX)).is_some());
     }
 }
