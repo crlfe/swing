@@ -9,7 +9,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path as UrlPath, Query, Request as HttpRequest, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -123,6 +123,7 @@ pub fn build_router(state: AppState) -> Router {
 
     router
         .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -232,7 +233,108 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const ALLOWED_HOSTS: &[&str] = &["swing.localhost", "localhost", "127.0.0.1", "[::1]"];
+
+fn host_allowed(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::HOST) else {
+        return false;
+    };
+    let Ok(host) = value.to_str() else {
+        return false;
+    };
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &host[..end + 2],
+            None => return false,
+        }
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    let host = host.trim_end_matches('.');
+    ALLOWED_HOSTS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+}
+
+fn origin_allowed(origin: &str) -> bool {
+    if origin == "null" {
+        return false;
+    }
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    uri.host().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        ALLOWED_HOSTS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    })
+}
+
+fn request_provenance_allowed(headers: &HeaderMap, enforce_fetch_site: bool) -> bool {
+    if enforce_fetch_site {
+        if let Some(site) = headers.get("sec-fetch-site") {
+            match site.to_str() {
+                Ok(site) if !site.eq_ignore_ascii_case("cross-site") => {}
+                _ => return false,
+            }
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        match origin.to_str() {
+            Ok(origin) if origin_allowed(origin) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+async fn security_headers(req: HttpRequest, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; \
+             style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; \
+             base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
 async fn auth(State(state): State<AppState>, req: HttpRequest, next: Next) -> Response {
+    if !host_allowed(req.headers()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "invalid Host header\n",
+        )
+            .into_response();
+    }
+    let state_changing = !matches!(req.method(), &Method::GET | &Method::HEAD);
+    let websocket = req.headers().contains_key(header::UPGRADE);
+    if !request_provenance_allowed(req.headers(), state_changing || websocket) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "cross-site requests are not allowed\n",
+        )
+            .into_response();
+    }
     if let Some(candidate) = token_from_query(req.uri().query()) {
         if constant_time_eq(candidate.as_bytes(), state.token.as_bytes()) {
             let path = req.uri().path().to_string();
@@ -1047,4 +1149,73 @@ pub fn random_token() -> String {
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(*name, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    #[test]
+    fn accepts_only_loopback_hosts() {
+        for host in [
+            "swing.localhost",
+            "swing.localhost:1234",
+            "localhost:8080",
+            "127.0.0.1:9",
+            "[::1]:9",
+        ] {
+            assert!(
+                host_allowed(&headers(&[("host", host)])),
+                "{host} should be allowed"
+            );
+        }
+        for host in ["evil.example", "swing.localhost.evil", "169.254.1.1"] {
+            assert!(
+                !host_allowed(&headers(&[("host", host)])),
+                "{host} should be rejected"
+            );
+        }
+        assert!(!host_allowed(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn rejects_cross_site_origins() {
+        assert!(origin_allowed("http://swing.localhost:1234"));
+        assert!(origin_allowed("https://localhost"));
+        assert!(origin_allowed("http://127.0.0.1:9"));
+        assert!(!origin_allowed("https://evil.example"));
+        assert!(!origin_allowed("null"));
+        assert!(!origin_allowed("not a uri"));
+    }
+
+    #[test]
+    fn rejects_cross_site_provenance() {
+        assert!(!request_provenance_allowed(
+            &headers(&[("sec-fetch-site", "cross-site")]),
+            true
+        ));
+        assert!(!request_provenance_allowed(
+            &headers(&[("origin", "https://evil.example")]),
+            false
+        ));
+        assert!(request_provenance_allowed(
+            &headers(&[("sec-fetch-site", "cross-site")]),
+            false
+        ));
+        assert!(request_provenance_allowed(
+            &headers(&[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "http://swing.localhost:1234"),
+            ]),
+            true,
+        ));
+    }
 }

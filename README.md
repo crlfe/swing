@@ -246,6 +246,6 @@ The `/tmp` directories used by the smoke scripts are only ephemeral test state.
 - `/api/audit` and `/api/events` may contain any sensitive data the container
   or agent has had access to, including command arguments and filesystem
   paths. Treat the audit stream as container data, not public metadata.
-- The HTTP control plane validates the token, sets a strict cookie, and binds
-  only to loopback. Host/Origin validation and egress filtering are tracked in
-  later milestones.
+- The HTTP control plane validates the token, sets a strict cookie, binds
+  only to loopback, and rejects non-loopback `Host` headers and cross-site
+  origins. Egress filtering is tracked in later milestones.
