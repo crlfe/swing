@@ -3,6 +3,20 @@
 Next work, pending cleanups, and longer-term direction. Design details live in
 [DESIGN.md](DESIGN.md); completed milestones live in DESIGN.md §11.
 
+## Alpha readiness
+
+- [ ] Validate `Host` and browser `Origin` on HTTP requests, including
+      WebSocket upgrades, and add baseline security response headers.
+- [ ] Start the inference proxy only when the user clicks **Agent**, not for
+      every VM container at creation time.
+- [ ] Share in-container HTTP servers as subdomains under `swing.localhost`.
+      Define the wildcard/host-validation model and its security implications
+      before publishing the alpha.
+- [ ] Complete a UI review and cleanup before alpha.
+
+Workspaces are per-container. The agent is expected to have write access to its
+own container workspace; it does not get a shared VM or host workspace.
+
 ## Prototype 2 — agent harness
 
 Put `@xterm/xterm` in the web app and connect it to `opencode --standalone`
