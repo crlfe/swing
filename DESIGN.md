@@ -185,6 +185,12 @@ can claim it with `AcceptTcp { listener, token }`, which turns that stream into
 a raw byte bridge. Tokens expire after ten seconds and a small pending-connection
 limit applies backpressure.
 
+The harness uses this for model traffic: the host runs an HTTP proxy over
+accepted streams, injects `OPENCODE_API_KEY`, `x-opencode-session`, and an
+identifying user agent, and forwards only `/v1/chat/completions` to OpenCode Go.
+The container's OpenCode provider points at `127.0.0.1:18080/v1` with a dummy
+token; it has no network interface and never sees the real key.
+
 Stream types:
 
 | Type | Direction | Purpose |

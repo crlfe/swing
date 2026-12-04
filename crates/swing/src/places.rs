@@ -513,6 +513,21 @@ let
           opencode git ripgrep
         ];
 
+        # The harness talks to the host-side model proxy over loopback.
+        environment.etc."opencode/opencode.json".text = builtins.toJSON {
+          "$schema" = "https://opencode.ai/config.json";
+          model = "swing-proxy/deepseek-v4.1-flash";
+          providers = {
+            swing-proxy = {
+              name = "Swing model proxy";
+              env = [ "SWING_MODEL_TOKEN" ];
+              package = "@opencode/ai/providers/openai-compatible";
+              settings = { baseURL = "http://127.0.0.1:18080/v1"; };
+              models = { "deepseek-v4.1-flash" = { }; };
+            };
+          };
+        };
+
         # The daemon owns the store, database, and log, and performs the
         # sandboxed builds. Containers are unprivileged clients.
         nix.settings = {

@@ -10,7 +10,7 @@ use swing_channel::Client;
 use swing_core::{
     accept_handshake, now_ms, write_frame, ContainerInfo, ContainerSpec, ContainerStatus,
     ErrorBody, Frame, FrameReader, Kind, Limits, Network, ReadMode, Request, Response, Role,
-    StoreStatus,
+    StoreStatus, TokenNotice,
 };
 use swing_store::Layout;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -343,7 +343,39 @@ async fn handle_request(
         };
         match client {
             Some(client) => {
-                if let Err(e) = proxy(tx, stream_id, &client, &forwards, &request).await {
+                // The host addresses listeners by its own stream id. Rewrite
+                // AcceptTcp to the executor's listener stream before opening
+                // the downstream stream.
+                let rewritten;
+                let request = if let Request::AcceptTcp {
+                    container,
+                    listener,
+                    token,
+                } = &request
+                {
+                    let exec_listener = forwards.lock().await.get(listener).map(|f| f.stream);
+                    let Some(exec_listener) = exec_listener else {
+                        send(
+                            tx,
+                            Frame::encode(
+                                stream_id,
+                                Kind::Err,
+                                &ErrorBody::new("not_found", "no such listener"),
+                            )?,
+                        )
+                        .await?;
+                        return Ok(());
+                    };
+                    rewritten = Request::AcceptTcp {
+                        container: container.clone(),
+                        listener: exec_listener,
+                        token: token.clone(),
+                    };
+                    &rewritten
+                } else {
+                    &request
+                };
+                if let Err(e) = proxy(tx, stream_id, &client, &forwards, request).await {
                     let frame = Frame::encode(
                         stream_id,
                         Kind::Err,
@@ -567,6 +599,12 @@ async fn proxy_stream(
         };
 
         let mut out = frame;
+        if out.kind == Kind::Token {
+            if let Ok(mut notice) = out.decode::<TokenNotice>() {
+                notice.listener = host_stream;
+                out = Frame::encode(host_stream, Kind::Token, &notice)?;
+            }
+        }
         out.stream = host_stream;
         if tx.send(out).await.is_err() {
             break;

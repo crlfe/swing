@@ -44,6 +44,7 @@ pub struct AppState {
     pub version: &'static str,
     pub places: Arc<Mutex<Vec<Place>>>,
     pub containers: Arc<Mutex<HashMap<String, String>>>,
+    pub model_proxies: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub guest_bin_dir: Option<PathBuf>,
 }
 
@@ -409,6 +410,21 @@ async fn create_container(
                 .lock()
                 .await
                 .insert(info.id.clone(), place.clone());
+            if info.tier == Tier::VmContainer {
+                let key = std::env::var("OPENCODE_API_KEY").ok();
+                match crate::model_proxy::start(client.clone(), info.id.clone(), key).await {
+                    Ok(handle) => {
+                        state
+                            .model_proxies
+                            .lock()
+                            .await
+                            .insert(info.id.clone(), handle);
+                    }
+                    Err(e) => {
+                        tracing::warn!(container = %info.id, "model proxy failed to start: {e:#}");
+                    }
+                }
+            }
             if !info.internal {
                 emit(
                     &state,
@@ -440,6 +456,9 @@ async fn destroy_container(
         })
         .await?;
     state.containers.lock().await.remove(&id);
+    if let Some(handle) = state.model_proxies.lock().await.remove(&id) {
+        handle.abort();
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

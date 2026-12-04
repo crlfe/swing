@@ -154,8 +154,9 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
 4. Create a container inside the VM and run commands or browse files. The guest
    supervisor is reached over the same framed protocol as the host supervisor.
    The image includes `opencode` 2.4.1; use the **Agent** button or run
-   `opencode --standalone` in the terminal. Model credentials and the host-side
-   proxy are not wired yet.
+   `XDG_CONFIG_HOME=/etc SWING_MODEL_TOKEN=swing-proxy opencode --standalone`.
+   Set `OPENCODE_API_KEY` in the host environment before starting `swing`; the
+   model proxy injects it on the host and the container never sees it.
 
 ## Test
 

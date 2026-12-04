@@ -1,3 +1,4 @@
+mod model_proxy;
 mod places;
 mod server;
 mod supervisor_client;
@@ -131,6 +132,7 @@ async fn main() -> Result<()> {
         version: server::version(),
         places: Default::default(),
         containers: Default::default(),
+        model_proxies: Default::default(),
         guest_bin_dir,
     };
     state.places.lock().await.push(host);

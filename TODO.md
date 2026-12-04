@@ -52,10 +52,10 @@ Provider decision: **OpenCode Go**, model `opencode-go/deepseek-v4.1-flash`.
 
 - [x] Listener/token primitive: loopback TCP listeners, host-claimed tokens,
       bounded pending connections, and bidirectional `StreamData::Raw` streams.
-- [ ] Host model proxy over accepted streams, with key/session/user-agent
+- [x] Host model proxy over accepted streams, with key/session/user-agent
       injection and SSE passthrough.
-- [ ] Container OpenCode provider config pointing at the local listener.
-- [ ] End-to-end prompt test through the VM.
+- [x] Container OpenCode provider config pointing at the local listener.
+- [x] End-to-end prompt test through the VM with `deepseek-v4.1-flash`.
 - [ ] Approval model: RPC shape, which actions require approval, and how diffs
       and commands are surfaced to the user.
 - Workspace mode: live share versus copy-and-diff for adversarial agents.
