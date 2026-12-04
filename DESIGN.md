@@ -447,10 +447,39 @@ http://swing.localhost:<port>/?token=<base64url>
 | `POST` | `/api/bootstrap` | Bootstrap the store |
 | `POST` | `/api/images` | Build the VM image |
 | `POST` | `/api/containers/:id/promote` | Promote paths from a container |
+| `POST` | `/api/containers/:id/shares` | Register an in-container HTTP port |
+| `GET` | `/api/shares` | List shared app hosts |
+| `DELETE` | `/api/shares/:host` | Remove a shared app host |
 
 `/api/audit` and the SSE stream may contain any sensitive data the container
 or agent has had access to, including command arguments, filesystem paths,
 and store paths. Treat them as sensitive container data.
+
+### 8.2.1 Shared app hosts
+
+An in-container HTTP server can be shared at a random
+`app-<label>.swing.localhost:<port>` host. The host dispatcher checks `Host`
+before control-plane auth: `swing.localhost` and the loopback aliases use the
+control router, registered app hosts use the app proxy, and everything else
+returns `421 Misdirected Request`.
+
+- Creating a share returns a one-time `/_swing/auth?token=...` URL.
+- The exchange sets a host-only `swing_app_session` cookie (`HttpOnly;
+  SameSite=Strict; Path=/`) and redirects to `/`. No `Domain` attribute is
+  used, so the cookie cannot reach `swing.localhost` or another app host.
+- The proxy validates the cookie on every request, then removes it from the
+  `Cookie` header before forwarding. The app process never sees it.
+- App `Set-Cookie` headers drop the reserved name and any `Domain` attribute,
+  so an app cannot target the parent domain or the control plane.
+- App hosts get only neutral response hardening (`X-Content-Type-Options:
+  nosniff`); the control-plane CSP and framing rules do not apply.
+- `Origin`, when present, must equal the app's own origin. Cross-app requests
+  are rejected even though all subdomains are same-site.
+- Forwarding uses `ConnectTcp` to `127.0.0.1:<port>` inside the container and
+  an HTTP-level reverse proxy, so headers and cookies can be sanitized per
+  request. Request bodies are capped at 16 MiB and response bodies at 32 MiB.
+- WebSocket upgrades and SSE responses are not implemented yet and return
+  `501`.
 
 ### 8.3 Events
 

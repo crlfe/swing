@@ -9,9 +9,13 @@ Next work, pending cleanups, and longer-term direction. Design details live in
       WebSocket upgrades, and add baseline security response headers.
 - [x] Start the inference proxy only when the user clicks **Agent**, not for
       every VM container at creation time.
-- [ ] Share in-container HTTP servers as subdomains under `swing.localhost`.
-      Define the wildcard/host-validation model and its security implications
-      before publishing the alpha.
+- [x] Share in-container HTTP servers as subdomains under `swing.localhost`.
+      Random `app-<label>.swing.localhost` hosts are registered per container
+      port, authenticated with a host-only `HttpOnly` cookie, and forwarded
+      over `ConnectTcp`.
+- [ ] Stream WebSocket upgrades and SSE responses through the shared app proxy;
+      both currently return `501`. Until then, only ordinary HTTP sharing is
+      supported.
 - [ ] Complete a UI review and cleanup before alpha.
 
 Workspaces are per-container. The agent is expected to have write access to its
