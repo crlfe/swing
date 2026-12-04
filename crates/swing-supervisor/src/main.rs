@@ -804,6 +804,11 @@ async fn create_container(
         }
     };
 
+    let workspace_label = workspace
+        .strip_prefix(&data_dir)
+        .unwrap_or(&workspace)
+        .to_string_lossy()
+        .to_string();
     let container = Container {
         info: ContainerInfo {
             id: id.clone(),
@@ -811,7 +816,7 @@ async fn create_container(
             tier: spec.tier,
             status: ContainerStatus::Running,
             network: spec.network,
-            workspace: workspace.to_string_lossy().to_string(),
+            workspace: workspace_label,
             pid: child.id(),
             created_at_ms: now_ms(),
             internal: spec.internal,

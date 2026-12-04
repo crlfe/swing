@@ -88,6 +88,7 @@ pub struct ContainerInfo {
     pub tier: Tier,
     pub status: ContainerStatus,
     pub network: Network,
+    /// Workspace name relative to the place's data directory.
     pub workspace: String,
     pub pid: Option<u32>,
     pub created_at_ms: u64,
