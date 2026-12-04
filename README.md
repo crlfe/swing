@@ -135,6 +135,10 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
    linking avoids depending on the host's glibc. The image embeds these
    binaries, so rebuild the image after changing the guest code.
 
+   A normal `cargo build` also rebuilds the release guest binaries and
+   `web/dist` automatically. Set `SWING_SKIP_ASSETS=1` to skip both, or
+   `SWING_SKIP_GUEST_BUILD=1` / `SWING_SKIP_WEB_BUILD=1` to skip one.
+
 2. Click **Build image** (or `POST /api/images`). This builds the repart image
    inside a container, then promotes the resulting store path. Expect a few
    minutes and a few GB on first run. The output is a store directory
