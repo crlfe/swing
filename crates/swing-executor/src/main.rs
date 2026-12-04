@@ -238,6 +238,56 @@ async fn listen_tcp(
     Ok(())
 }
 
+async fn connect_tcp(
+    port: u16,
+    stream_id: u32,
+    tx: mpsc::Sender<Frame>,
+    streams: &SharedStreams,
+) -> Result<()> {
+    let socket = match tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(e)) => {
+            send_error(
+                &tx,
+                stream_id,
+                "connect_failed",
+                &format!("connecting to 127.0.0.1:{port}: {e}"),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            send_error(
+                &tx,
+                stream_id,
+                "connect_timeout",
+                &format!("timed out connecting to 127.0.0.1:{port}"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let (input_tx, mut input_rx) = mpsc::channel(64);
+    streams.lock().await.raw.insert(stream_id, input_tx);
+    if tx
+        .send(Frame::encode(stream_id, Kind::Resp, &Response::Connected)?)
+        .await
+        .is_err()
+    {
+        streams.lock().await.raw.remove(&stream_id);
+        return Ok(());
+    }
+    let result = bridge(socket, tx.clone(), stream_id, &mut input_rx).await;
+    streams.lock().await.raw.remove(&stream_id);
+    result
+}
+
 async fn accept_tcp(
     listener: u32,
     token: String,
@@ -384,6 +434,9 @@ async fn handle_request(
         } => {
             accept_tcp(listener, token, stream_id, tx.clone(), streams).await?;
         }
+        Request::ConnectTcp { port, .. } => {
+            connect_tcp(port, stream_id, tx.clone(), streams).await?;
+        }
         other => {
             let msg = format!("executor cannot handle {other:?}");
             let frame = Frame::encode(stream_id, Kind::Err, &ErrorBody::new("unsupported", msg))?;
@@ -459,6 +512,47 @@ mod tests {
         tcp.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
 
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_bridges_to_a_loopback_server() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            socket.read_exact(&mut buf).await.unwrap();
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = SafeRoot::new(tmp.path()).unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve(server, root));
+        let client = Client::connect_stream(client).await.unwrap();
+        let mut stream = client
+            .open_stream(&Request::ConnectTcp {
+                container: "test".into(),
+                port,
+            })
+            .await
+            .unwrap();
+        let connected = stream.recv().await.unwrap();
+        assert!(matches!(
+            connected.decode::<Response>().unwrap(),
+            Response::Connected
+        ));
+        stream
+            .send(Kind::Data, &StreamData::Raw(b"ping".to_vec()))
+            .await
+            .unwrap();
+        let frame = stream.recv().await.unwrap();
+        match frame.decode::<StreamData>().unwrap() {
+            StreamData::Raw(data) => assert_eq!(data, b"pong"),
+            other => panic!("unexpected data {other:?}"),
+        }
+        echo.await.unwrap();
         task.abort();
     }
 }

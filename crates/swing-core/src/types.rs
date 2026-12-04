@@ -196,6 +196,11 @@ pub enum Request {
         listener: u32,
         token: String,
     },
+    /// Connect to a loopback TCP server inside the container.
+    ConnectTcp {
+        container: String,
+        port: u16,
+    },
     Promote {
         container: String,
         paths: Vec<String>,
@@ -217,6 +222,7 @@ pub enum Response {
     ExecStarted { pid: u32 },
     ExecExit { code: i32 },
     Listening { port: u16 },
+    Connected,
     Promoted { paths: Vec<String> },
     StoreStatus(StoreStatus),
 }
@@ -226,7 +232,7 @@ impl Response {
     pub fn keeps_stream_open(&self) -> bool {
         matches!(
             self,
-            Response::ExecStarted { .. } | Response::Listening { .. }
+            Response::ExecStarted { .. } | Response::Listening { .. } | Response::Connected
         )
     }
 }

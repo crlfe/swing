@@ -335,7 +335,8 @@ async fn handle_request(
     if let Request::Fs { container, .. }
     | Request::Exec { container, .. }
     | Request::ListenTcp { container, .. }
-    | Request::AcceptTcp { container, .. } = &request
+    | Request::AcceptTcp { container, .. }
+    | Request::ConnectTcp { container, .. } = &request
     {
         let client = {
             let guard = state.lock().await;
@@ -537,7 +538,8 @@ async fn handle_request(
         Request::Fs { .. }
         | Request::Exec { .. }
         | Request::ListenTcp { .. }
-        | Request::AcceptTcp { .. } => unreachable!(),
+        | Request::AcceptTcp { .. }
+        | Request::ConnectTcp { .. } => unreachable!(),
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use crate::types::{ErrorBody, Hello, Role};
 /// Wire-compatibility version. Bump this whenever a protocol type or frame
 /// kind changes: postcard is not self-describing, so field additions are not
 /// forward/backward compatible.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const CHUNK: usize = 256 * 1024;
 pub const CREDIT_WINDOW: usize = 1024 * 1024;
