@@ -628,6 +628,49 @@ struct SandboxStore {
     cacert: Option<String>,
 }
 
+fn canonical_data_dir(data_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("creating data directory {}", data_dir.display()))?;
+    std::fs::canonicalize(data_dir)
+        .with_context(|| format!("resolving data directory {}", data_dir.display()))
+}
+
+fn confine_workspace(path: &Path, data_dir: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        bail!("workspace {} must be an absolute path", path.display());
+    }
+    let root = canonical_data_dir(data_dir)?;
+    if !path.starts_with(&root) && !path.starts_with(data_dir) {
+        bail!("workspace {} is outside the data directory", path.display());
+    }
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("creating workspace {}", path.display()))?;
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("resolving workspace {}", path.display()))?;
+    if !canonical.starts_with(&root) {
+        bail!("workspace {} is outside the data directory", path.display());
+    }
+    Ok(canonical)
+}
+
+fn confine_rootfs(path: &Path, data_dir: &Path) -> Result<PathBuf> {
+    let root = canonical_data_dir(data_dir)?;
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("resolving rootfs {}", path.display()))?;
+    let nix_store = std::fs::canonicalize("/nix/store").ok();
+    let in_store = nix_store
+        .as_deref()
+        .is_some_and(|store| canonical.starts_with(store));
+    if canonical.starts_with(&root) || in_store {
+        Ok(canonical)
+    } else {
+        bail!(
+            "rootfs {} is outside /nix/store and the data directory",
+            path.display()
+        )
+    }
+}
+
 async fn create_container(
     spec: ContainerSpec,
     state: &State,
@@ -635,9 +678,10 @@ async fn create_container(
     args: &Args,
 ) -> Result<ContainerInfo> {
     let id = uuid::Uuid::new_v4().to_string();
+    let data_dir = canonical_data_dir(&args.data_dir)?;
     let workspace = match &spec.workspace {
-        Some(p) => PathBuf::from(p),
-        None => args.data_dir.join("workspaces").join(&id),
+        Some(p) => confine_workspace(Path::new(p), &data_dir)?,
+        None => data_dir.join("workspaces").join(&id),
     };
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("creating workspace {}", workspace.display()))?;
@@ -649,7 +693,7 @@ async fn create_container(
         );
     }
 
-    let runtime_dir = args.data_dir.join("run").join(&id);
+    let runtime_dir = data_dir.join("run").join(&id);
     std::fs::create_dir_all(&runtime_dir)
         .with_context(|| format!("creating runtime dir {}", runtime_dir.display()))?;
     let bin_dir = runtime_dir.join("bin");
@@ -717,10 +761,14 @@ async fn create_container(
         chown_recursive(&runtime_dir, 1000, 1000);
     }
 
-    let rootfs = spec
+    let rootfs = match spec
         .rootfs
         .clone()
-        .or_else(|| std::env::var("SWING_ROOTFS").ok());
+        .or_else(|| std::env::var("SWING_ROOTFS").ok())
+    {
+        Some(path) => Some(confine_rootfs(Path::new(&path), &data_dir)?),
+        None => None,
+    };
 
     let (client_stream, child_stream) =
         tokio::net::UnixStream::pair().context("creating the executor channel")?;
@@ -848,14 +896,14 @@ fn spawn_direct(
 /// container-side symlink. `/etc/resolv.conf` is commonly a symlink into
 /// `/run`, which is not part of the sandbox; bind the resolved target at the
 /// symlink's target path instead of trying to mount over the link itself.
-fn bind_host_etc_file(cmd: &mut Command, rootfs: Option<&str>, name: &str) {
+fn bind_host_etc_file(cmd: &mut Command, rootfs: Option<&Path>, name: &str) {
     let host = Path::new("/etc").join(name);
     let Ok(source) = std::fs::canonicalize(&host) else {
         return;
     };
     let container = Path::new("/etc").join(name);
     let actual = match rootfs {
-        Some(root) => Path::new(root).join("etc").join(name),
+        Some(root) => root.join("etc").join(name),
         None => container.clone(),
     };
 
@@ -905,7 +953,7 @@ fn resolve_link(base: &Path, link: &Path) -> std::path::PathBuf {
 fn spawn_bwrap(
     runtime_dir: &Path,
     workspace: &Path,
-    rootfs: Option<&str>,
+    rootfs: Option<&Path>,
     network: Network,
     store: &SandboxStore,
     control: tokio::net::UnixStream,
@@ -980,6 +1028,12 @@ fn spawn_bwrap(
         .arg("--bind")
         .arg(workspace)
         .arg("/workspace");
+
+    if rootfs.is_some() {
+        // The rootfs needs to stay writable while bwrap creates the mount
+        // points above, then becomes read-only for the container itself.
+        cmd.arg("--remount-ro").arg("/");
+    }
 
     let mut path_parts: Vec<String> = Vec::new();
     if let Some(bin) = &store.nix_bin {
