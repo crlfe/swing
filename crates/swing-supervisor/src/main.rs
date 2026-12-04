@@ -628,9 +628,19 @@ struct SandboxStore {
     cacert: Option<String>,
 }
 
+fn create_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 fn canonical_data_dir(data_dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("creating data directory {}", data_dir.display()))?;
+    create_private_dir(data_dir)?;
     std::fs::canonicalize(data_dir)
         .with_context(|| format!("resolving data directory {}", data_dir.display()))
 }
@@ -643,8 +653,7 @@ fn confine_workspace(path: &Path, data_dir: &Path) -> Result<PathBuf> {
     if !path.starts_with(&root) && !path.starts_with(data_dir) {
         bail!("workspace {} is outside the data directory", path.display());
     }
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("creating workspace {}", path.display()))?;
+    create_private_dir(path)?;
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("resolving workspace {}", path.display()))?;
     if !canonical.starts_with(&root) {
@@ -683,8 +692,7 @@ async fn create_container(
         Some(p) => confine_workspace(Path::new(p), &data_dir)?,
         None => data_dir.join("workspaces").join(&id),
     };
-    std::fs::create_dir_all(&workspace)
-        .with_context(|| format!("creating workspace {}", workspace.display()))?;
+    create_private_dir(&workspace)?;
     let readme = workspace.join("README.md");
     if !readme.exists() {
         let _ = std::fs::write(
@@ -694,10 +702,9 @@ async fn create_container(
     }
 
     let runtime_dir = data_dir.join("run").join(&id);
-    std::fs::create_dir_all(&runtime_dir)
-        .with_context(|| format!("creating runtime dir {}", runtime_dir.display()))?;
+    create_private_dir(&runtime_dir)?;
     let bin_dir = runtime_dir.join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
+    create_private_dir(&bin_dir)?;
     let runtime_executor = bin_dir.join("swing-executor");
     if !runtime_executor.exists() {
         if std::fs::hard_link(&args.executor, &runtime_executor).is_err() {
