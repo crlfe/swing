@@ -229,6 +229,12 @@ The `/tmp` directories used by the smoke scripts are only ephemeral test state.
 
 - The container tier shares the host kernel and is not an adversarial boundary.
   Adversarial agents and untrusted projects require the `vm+container` tier.
+- Host-tier containers intentionally retain broad hardware access for local
+  inference: they can read host-global `/proc` data (CPU, memory, disks, kernel
+  build identity) and the host `/etc` (including local user names), and may
+  access `/dev/kvm`. This is accepted for semi-trusted host containers;
+  fingerprinting is not a goal there. See the sanitization TODO in
+  [TODO.md](TODO.md).
 - The filesystem API resolves paths beneath the workspace root and rejects
   `..`, absolute paths, and symlink escapes.
 - The HTTP control plane validates the token, sets a strict cookie, and binds

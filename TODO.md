@@ -87,6 +87,17 @@ Deferred from the codebase review; none block P2.0.
 - [ ] Consider removing the supervisor's `--socket` debug mode once the
       inherited-fd and serial transports cover all supported places.
 
+## Host-tier sanitization
+
+Host containers deliberately keep the hardware access needed for local
+inference. Fingerprinting is accepted there, but containers that do not need
+that access should expose less of the host.
+
+- [ ] Design the level of host-container sanitization. Keep the CPU, memory,
+      and device access needed for local inference (including `/dev/kvm` where
+      appropriate), while narrowing `/proc`, `/etc`, device, and network views
+      for containers that do not need them. See DESIGN.md §4.
+
 ## v1
 
 Promotion gates (build → test → human approval → signed); tier policy

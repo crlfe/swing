@@ -71,6 +71,11 @@ Rules:
   It uses a private hardlink session store and local Nix with the userns
   sandbox enabled; the container is still the only boundary, its session
   database is writable, and promotion is explicit.
+- Host-tier containers intentionally retain broad hardware access so local
+  inference can use the host CPU, memory, and selected devices. They can read
+  host-global `/proc` data and the host `/etc`, and may access `/dev/kvm`.
+  Fingerprinting is accepted for this tier. Sanitization is workload-dependent
+  and tracked in [TODO.md](TODO.md).
 - Any adversarial agent or untrusted project runs `vm+container`. The supervisor
   enforces this from the tier field; the UI displays the tier of every session.
 - In the VM tier the guest `nix-daemon` owns the store, database, and log and
