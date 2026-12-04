@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
@@ -8,17 +9,22 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request as HttpRequest, Response as HttpResponse, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use reqwest::Client as Upstream;
 use swing_channel::Client;
 use swing_core::{Kind, Request, Response, StreamData, TokenNotice};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 pub mod model;
 
 const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared settings for a host-side proxy exposed to a container.
 #[derive(Clone)]
@@ -66,11 +72,14 @@ pub async fn start(
     let upstream = Upstream::builder()
         .user_agent(config.user_agent.as_ref())
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .build()
         .context("building the upstream HTTP client")?;
     let session: Arc<str> = Arc::from(uuid::Uuid::new_v4().to_string());
     let listener_id = listener.id;
     let config = Arc::new(config);
+    let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     Ok(tokio::spawn(async move {
         loop {
@@ -87,12 +96,17 @@ pub async fn start(
                             continue;
                         }
                     };
+                    let permit = match connections.clone().acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    };
                     let client = client.clone();
                     let container = container.clone();
                     let config = config.clone();
                     let upstream = upstream.clone();
                     let session = session.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = accept(
                             client,
                             container,
@@ -146,6 +160,8 @@ async fn accept(
         async move { Ok::<_, Infallible>(proxy_request(request, config, upstream, session).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
         .serve_connection(TokioIo::new(http_side), service)
         .await;
     pump.abort();
@@ -205,10 +221,7 @@ async fn proxy_request(
         Ok(response) => response,
         Err(e) => {
             warn!("proxy request failed: {e:#}");
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream request failed: {e:#}"),
-            )
+            error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
     }
 }
