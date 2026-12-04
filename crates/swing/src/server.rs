@@ -67,7 +67,7 @@ pub struct AuthToken {
     pub created: Instant,
 }
 
-const APP_COOKIE: &str = "swing_app_session";
+pub(crate) const APP_COOKIE: &str = "swing_app_session";
 const APP_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub struct ApiError {
@@ -401,16 +401,18 @@ async fn security_headers(req: HttpRequest, next: Next) -> Response {
                  base-uri 'none'; frame-ancestors 'none'",
             ),
         );
+        headers.insert(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
-    headers.insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
+    // Shared apps own their content and framing rules; only apply neutral
+    // transport hardening here.
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     if is_api {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -494,11 +496,21 @@ async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Respon
         );
     }
 
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        "shared app proxy is not implemented yet\n",
+    let client = match container_client(&state, &share.container).await {
+        Ok(client) => client,
+        Err(e) => return e.into_response(),
+    };
+    crate::proxy::app::forward(
+        client,
+        crate::proxy::app::Target {
+            container: share.container.clone(),
+            port: share.port,
+            host: share.host.clone(),
+            public_port: state.port,
+        },
+        req,
     )
-        .into_response()
+    .await
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -512,8 +524,7 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
-#[allow(dead_code)] // used by the HTTP forwarding layer next
-fn strip_cookie(header: &str, name: &str) -> String {
+pub(crate) fn strip_cookie(header: &str, name: &str) -> String {
     header
         .split(';')
         .map(str::trim)

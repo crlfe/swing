@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+pub mod app;
 pub mod model;
 
 const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
@@ -168,7 +169,7 @@ async fn accept(
     Ok(())
 }
 
-async fn pump(mut stream: swing_channel::Stream, io: DuplexStream) {
+pub(crate) async fn pump(mut stream: swing_channel::Stream, io: DuplexStream) {
     let (mut read, mut write) = tokio::io::split(io);
     let mut buf = vec![0u8; 32 * 1024];
     loop {
