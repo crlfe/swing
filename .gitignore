@@ -4,3 +4,12 @@
 *.log
 .DS_Store
 /.guest-target
+.env
+.env.*
+*.pem
+*.key
+*.p12
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
