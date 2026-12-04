@@ -890,7 +890,8 @@ fn spawn_direct(
     control: tokio::net::UnixStream,
 ) -> Result<Child> {
     let mut cmd = Command::new(executor);
-    cmd.env("SWING_CONTROL_FD", "3")
+    cmd.env_clear()
+        .env("SWING_CONTROL_FD", "3")
         .env("SWING_WORKSPACE", workspace)
         .kill_on_drop(true);
     if let Some(bin) = &store.nix_bin {
