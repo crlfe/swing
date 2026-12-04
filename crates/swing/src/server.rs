@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -56,7 +57,18 @@ pub struct AppShare {
     pub container: String,
     /// TCP port inside the container.
     pub port: u16,
+    pub session: Arc<str>,
+    pub token: Arc<Mutex<Option<AuthToken>>>,
 }
+
+#[derive(Debug)]
+pub struct AuthToken {
+    pub value: String,
+    pub created: Instant,
+}
+
+const APP_COOKIE: &str = "swing_app_session";
+const APP_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub struct ApiError {
     status: StatusCode,
@@ -425,15 +437,96 @@ async fn host_dispatch(State(state): State<AppState>, req: HttpRequest, next: Ne
     };
     let share = state.shares.lock().await.get(&host).cloned();
     match share {
-        Some(share) => app_proxy(share, req).await,
+        Some(share) => app_proxy(state, share, req).await,
         None => (StatusCode::MISDIRECTED_REQUEST, "unknown Host header\n").into_response(),
     }
 }
 
-async fn app_proxy(_share: AppShare, _req: HttpRequest) -> Response {
+async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let Ok(origin) = origin.to_str() else {
+            return text_response(StatusCode::FORBIDDEN, "invalid Origin header");
+        };
+        let expected = format!("http://{}:{}", share.host, state.port);
+        if origin != expected {
+            return text_response(
+                StatusCode::FORBIDDEN,
+                "cross-origin requests are not allowed",
+            );
+        }
+    }
+
+    let query = req.uri().query().unwrap_or_default();
+    let is_auth = req.uri().path() == "/_swing/auth";
+    if is_auth {
+        let Some(token) = token_from_query(Some(query)) else {
+            return text_response(StatusCode::UNAUTHORIZED, "missing share token");
+        };
+        let mut guard = share.token.lock().await;
+        let valid = guard.as_ref().is_some_and(|stored| {
+            stored.created.elapsed() <= APP_TOKEN_TTL
+                && constant_time_eq(token.as_bytes(), stored.value.as_bytes())
+        });
+        if !valid {
+            return text_response(StatusCode::UNAUTHORIZED, "invalid or expired share token");
+        }
+        *guard = None;
+        drop(guard);
+        let cookie = format!(
+            "{APP_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+            share.session
+        );
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::SET_COOKIE, cookie)
+            .header(header::LOCATION, "/")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    let authorized = cookie_value(req.headers(), APP_COOKIE)
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), share.session.as_bytes()));
+    if !authorized {
+        return text_response(
+            StatusCode::UNAUTHORIZED,
+            "shared app authentication required",
+        );
+    }
+
     (
         StatusCode::NOT_IMPLEMENTED,
         "shared app proxy is not implemented yet\n",
+    )
+        .into_response()
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookies.split(';') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix(&format!("{name}=")) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[allow(dead_code)] // used by the HTTP forwarding layer next
+fn strip_cookie(header: &str, name: &str) -> String {
+    header
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.starts_with(&format!("{name}=")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn text_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!("{message}\n"),
     )
         .into_response()
 }
@@ -459,16 +552,25 @@ async fn create_share(
             break candidate;
         }
     };
+    let token = server_token();
     let share = AppShare {
         host: host.clone(),
         container: id,
         port: body.port,
+        session: Arc::from(server_token()),
+        token: Arc::new(Mutex::new(Some(AuthToken {
+            value: token.clone(),
+            created: Instant::now(),
+        }))),
     };
     state.shares.lock().await.insert(host.clone(), share);
     Ok(Json(json!({
         "host": host,
         "port": body.port,
-        "url": format!("http://{host}:{}/", state.port),
+        "url": format!(
+            "http://{host}:{}/_swing/auth?token={token}",
+            state.port
+        ),
     })))
 }
 
@@ -1359,6 +1461,10 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+fn server_token() -> String {
+    crate::server::random_token()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,5 +1569,21 @@ mod tests {
             Some("[::1]")
         );
         assert_eq!(request_host(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn strips_only_the_reserved_cookie() {
+        assert_eq!(
+            strip_cookie("a=1; swing_app_session=secret; b=2", APP_COOKIE),
+            "a=1; b=2"
+        );
+        assert_eq!(strip_cookie("swing_app_session=secret", APP_COOKIE), "");
+    }
+
+    #[test]
+    fn reads_named_cookie_values() {
+        let headers = headers(&[("cookie", "a=1; swing_app_session=secret; b=2")]);
+        assert_eq!(cookie_value(&headers, APP_COOKIE), Some("secret"));
+        assert_eq!(cookie_value(&headers, "missing"), None);
     }
 }
