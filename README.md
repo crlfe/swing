@@ -61,8 +61,9 @@ target/debug/swing --port 0 --open
 
 The URL printed at startup contains a one-time access token. Opening it
 exchanges the token for an `HttpOnly; SameSite=Strict` cookie and redirects,
-so the token does not remain in the address bar. All traffic is bound to
-`127.0.0.1`.
+so the token does not remain in the address bar. The server binds to
+`127.0.0.1`, but the printed URL uses `swing.localhost`; that keeps the session
+cookie isolated from other local servers on the same port.
 
 Data (workspaces, runtime dirs) defaults to `$XDG_DATA_HOME/swing`; override
 with `--data-dir` or `SWING_DATA_DIR`.

@@ -96,10 +96,23 @@ async fn main() -> Result<()> {
     let supervisor_bin = std::env::var("SWING_SUPERVISOR_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            std::env::current_exe()
+            let dir = std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("swing-supervisor")))
-                .unwrap_or_else(|| PathBuf::from("swing-supervisor"))
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            // `cargo run -p swing` builds the swing package, not the sibling
+            // supervisor package. build.rs drops the static guest tools beside
+            // the binary; they are host-compatible and can serve as the host
+            // supervisor/executor too.
+            for candidate in [
+                dir.join("swing-supervisor"),
+                dir.join("guest").join("swing-supervisor"),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            dir.join("swing-supervisor")
         });
 
     let (client_stream, child_stream) =
@@ -141,7 +154,7 @@ async fn main() -> Result<()> {
         .await
         .context("binding the local HTTP server")?;
     let addr = listener.local_addr()?;
-    let url = format!("http://{}:{}/?token={}", addr.ip(), addr.port(), token);
+    let url = format!("http://swing.localhost:{}/?token={}", addr.port(), token);
 
     server::emit(
         &state,

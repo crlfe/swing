@@ -3,6 +3,7 @@ name = "swing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "swing"
 
 [[bin]]
 name = "swing"

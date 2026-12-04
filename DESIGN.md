@@ -406,12 +406,13 @@ view, including overlay layers.
 `swing` binds `127.0.0.1:0`, generates a 32-byte token, and prints:
 
 ```
-http://127.0.0.1:<port>/?token=<base64url>
+http://swing.localhost:<port>/?token=<base64url>
 ```
 
 - On first request the token is exchanged for an `HttpOnly; SameSite=Strict;
   Path=/` cookie, followed by a 302 to strip the token from the URL.
-- `Host` must be `127.0.0.1:<port>` or `localhost:<port>`. `Origin` is validated
+- The browser URL uses `swing.localhost:<port>` so its cookie is not shared with
+  other local servers. `Origin` is validated
   on state-changing requests. Requests with `Sec-Fetch-Site: cross-site` are
   rejected. No CORS headers are emitted.
 - `Referrer-Policy: no-referrer`; CSP allows only same-origin assets.
