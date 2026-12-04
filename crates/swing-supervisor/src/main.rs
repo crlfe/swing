@@ -650,14 +650,52 @@ fn confine_workspace(path: &Path, data_dir: &Path) -> Result<PathBuf> {
         bail!("workspace {} must be an absolute path", path.display());
     }
     let root = canonical_data_dir(data_dir)?;
-    if !path.starts_with(&root) && !path.starts_with(data_dir) {
-        bail!("workspace {} is outside the data directory", path.display());
+    let allowed = root.join("workspaces");
+    create_private_dir(&allowed)?;
+
+    // Resolve the parent before creating the workspace so an existing symlink
+    // cannot make the permission change or mkdir act outside the workspace
+    // root, then verify the final entry after creation.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workspace {} has no parent", path.display()))?;
+    let parent = std::fs::canonicalize(parent)
+        .with_context(|| format!("resolving workspace parent {}", parent.display()))?;
+    if !parent.starts_with(&allowed) {
+        bail!(
+            "workspace {} is outside the workspace directory",
+            path.display()
+        );
     }
-    create_private_dir(path)?;
-    let canonical = std::fs::canonicalize(path)
-        .with_context(|| format!("resolving workspace {}", path.display()))?;
-    if !canonical.starts_with(&root) {
-        bail!("workspace {} is outside the data directory", path.display());
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("workspace {} has no name", path.display()))?;
+    let target = parent.join(name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => bail!("workspace {} is not a directory", target.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&target)
+                .with_context(|| format!("creating workspace {}", target.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("setting permissions on {}", target.display()))?;
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("checking workspace {}", target.display()))
+        }
+    }
+    let canonical = std::fs::canonicalize(&target)
+        .with_context(|| format!("resolving workspace {}", target.display()))?;
+    if !canonical.starts_with(&allowed) {
+        bail!(
+            "workspace {} is outside the workspace directory",
+            path.display()
+        );
     }
     Ok(canonical)
 }
@@ -670,11 +708,14 @@ fn confine_rootfs(path: &Path, data_dir: &Path) -> Result<PathBuf> {
     let in_store = nix_store
         .as_deref()
         .is_some_and(|store| canonical.starts_with(store));
-    if canonical.starts_with(&root) || in_store {
+    // Workspaces are container-controlled; they must never become the root
+    // filesystem of another container.
+    let in_workspaces = canonical.starts_with(root.join("workspaces"));
+    if in_store || (canonical.starts_with(&root) && !in_workspaces) {
         Ok(canonical)
     } else {
         bail!(
-            "rootfs {} is outside /nix/store and the data directory",
+            "rootfs {} is outside /nix/store and the trusted data directory",
             path.display()
         )
     }
@@ -690,7 +731,11 @@ async fn create_container(
     let data_dir = canonical_data_dir(&args.data_dir)?;
     let workspace = match &spec.workspace {
         Some(p) => confine_workspace(Path::new(p), &data_dir)?,
-        None => data_dir.join("workspaces").join(&id),
+        None => {
+            let workspaces = data_dir.join("workspaces");
+            create_private_dir(&workspaces)?;
+            workspaces.join(&id)
+        }
     };
     create_private_dir(&workspace)?;
     let readme = workspace.join("README.md");
@@ -1132,10 +1177,21 @@ fn spawn_bwrap(
 fn chown_recursive(path: &Path, uid: u32, gid: u32) {
     use std::os::unix::fs::lchown;
     let _ = lchown(path, Some(uid), Some(gid));
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            chown_recursive(&entry.path(), uid, gid);
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // Never follow a symlink when changing ownership. The workspace is
+        // container-controlled; descending through a planted link would let it
+        // redirect a root-owned recursive chown at other guest files.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            let _ = lchown(entry.path(), Some(uid), Some(gid));
+            continue;
         }
+        chown_recursive(&entry.path(), uid, gid);
     }
 }
 
@@ -1281,5 +1337,31 @@ mod tests {
             resolve_link(Path::new("/etc"), Path::new("resolv.conf.bak")),
             Path::new("/etc/resolv.conf.bak")
         );
+    }
+
+    #[test]
+    fn confines_workspaces_to_the_workspaces_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "swing-confine-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "swing-confine-outside-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(base.join("workspaces")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok = confine_workspace(&base.join("workspaces/one"), &base).unwrap();
+        assert!(ok.ends_with("workspaces/one"));
+        assert!(confine_workspace(&base.join("nix"), &base).is_err());
+
+        std::os::unix::fs::symlink(&outside, base.join("workspaces/escape")).unwrap();
+        assert!(confine_workspace(&base.join("workspaces/escape"), &base).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

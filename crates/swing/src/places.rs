@@ -307,7 +307,7 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
     }
 
     let id = uuid::Uuid::new_v4().to_string();
-    let workspace = data_dir.join("builds").join(&id);
+    let workspace = data_dir.join("workspaces").join(format!("build-{id}"));
     let bin = workspace.join("bin");
     std::fs::create_dir_all(&bin)?;
     for name in ["swing-supervisor", "swing-executor"] {
