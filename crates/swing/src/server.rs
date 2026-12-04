@@ -81,8 +81,79 @@ impl IntoResponse for ApiError {
 }
 
 pub async fn emit(state: &AppState, event: Event) {
-    state.log.lock().await.push(event.clone());
+    const MAX_EVENTS: usize = 4096;
+    let mut log = state.log.lock().await;
+    log.push(event.clone());
+    if log.len() > MAX_EVENTS {
+        let excess = log.len() - MAX_EVENTS;
+        log.drain(0..excess);
+    }
+    drop(log);
     let _ = state.events.send(event);
+}
+
+fn redact_argv(argv: &[String]) -> Vec<String> {
+    const MAX_ARGS: usize = 32;
+    const MAX_ARG_CHARS: usize = 512;
+
+    let mut out = Vec::with_capacity(argv.len().min(MAX_ARGS));
+    let mut previous_is_secret_flag = false;
+    for arg in argv.iter().take(MAX_ARGS) {
+        let mut redacted = if previous_is_secret_flag {
+            "[redacted]".to_string()
+        } else {
+            redact_arg(arg)
+        };
+        if redacted.chars().count() > MAX_ARG_CHARS {
+            redacted = redacted.chars().take(MAX_ARG_CHARS).collect::<String>() + "…";
+        }
+        out.push(redacted);
+        previous_is_secret_flag = is_secret_flag(arg);
+    }
+    out
+}
+
+fn is_secret_flag(arg: &str) -> bool {
+    let flag = arg.trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        flag.as_str(),
+        "token" | "password" | "passwd" | "secret" | "api-key" | "apikey"
+    ) || flag.ends_with("_token")
+        || flag.ends_with("-token")
+        || flag.ends_with("_key")
+        || flag.ends_with("-key")
+        || flag.ends_with("_secret")
+        || flag.ends_with("-secret")
+        || flag.ends_with("_password")
+        || flag.ends_with("-password")
+}
+
+fn redact_arg(arg: &str) -> String {
+    let lower = arg.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        return format!("{}Bearer [redacted]", &arg[..pos]);
+    }
+    if let Some(pos) = lower.find("authorization:") {
+        return format!("{}Authorization: [redacted]", &arg[..pos]);
+    }
+    if let Some((key, _value)) = arg.split_once('=') {
+        let bare = key.trim_start_matches('-').to_ascii_lowercase();
+        if matches!(
+            bare.as_str(),
+            "token" | "password" | "passwd" | "secret" | "api-key" | "apikey"
+        ) || bare.ends_with("_token")
+            || bare.ends_with("-token")
+            || bare.ends_with("_key")
+            || bare.ends_with("-key")
+            || bare.ends_with("_secret")
+            || bare.ends_with("-secret")
+            || bare.ends_with("_password")
+            || bare.ends_with("-password")
+        {
+            return format!("{key}=[redacted]");
+        }
+    }
+    arg.to_string()
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -732,7 +803,7 @@ async fn exec(
         &state,
         Event::Command {
             container: id.clone(),
-            argv: exec.argv.clone(),
+            argv: redact_argv(&exec.argv),
         },
     )
     .await;
@@ -927,7 +998,7 @@ async fn exec_ws_session(socket: WebSocket, state: AppState, client: Client, con
         &state,
         Event::Command {
             container: container.clone(),
-            argv: argv.clone(),
+            argv: redact_argv(&argv),
         },
     )
     .await;
@@ -1217,5 +1288,26 @@ mod tests {
             ]),
             true,
         ));
+    }
+
+    #[test]
+    fn redacts_common_secret_arguments() {
+        let argv = [
+            "tool",
+            "--token",
+            "abc123",
+            "--password=hunter2",
+            "curl -H 'Authorization: Bearer topsecret'",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let redacted = redact_argv(&argv);
+        assert_eq!(redacted[0], "tool");
+        assert_eq!(redacted[1], "--token");
+        assert_eq!(redacted[2], "[redacted]");
+        assert_eq!(redacted[3], "--password=[redacted]");
+        assert!(!redacted[4].contains("topsecret"));
+        assert!(redacted[4].contains("[redacted]"));
     }
 }

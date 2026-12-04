@@ -454,7 +454,10 @@ and store paths. Treat them as sensitive container data.
 
 ### 8.3 Events
 
-`swing` folds an append-only `Vec<Event>` and broadcasts new events over SSE.
+`swing` keeps a bounded recent-event `Vec<Event>` and broadcasts new events
+over SSE. Command arguments are truncated and common secret-shaped arguments
+are redacted, but the audit stream still reflects container activity and must be
+treated as sensitive.
 
 ```rust
 enum Event {
