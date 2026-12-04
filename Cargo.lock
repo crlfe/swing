@@ -1587,6 +1587,7 @@ dependencies = [
  "anyhow",
  "libc",
  "rand 0.8.8",
+ "rustix",
  "swing-channel",
  "swing-core",
  "tempfile",

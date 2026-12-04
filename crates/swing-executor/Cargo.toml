@@ -13,6 +13,7 @@ swing-core = { path = "../swing-core" }
 anyhow.workspace = true
 libc.workspace = true
 rand.workspace = true
+rustix = { version = "1", features = ["fs"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
