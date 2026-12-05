@@ -55,8 +55,10 @@ export function App() {
   const [containers, setContainers] = useState<ContainerInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [newName, setNewName] = useState("demo");
-  const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const error = actionError ?? refreshError;
 
   const selectedInfo = useMemo(
     () => containers.find((c) => c.id === selected) ?? null,
@@ -69,12 +71,12 @@ export function App() {
       const [ps, cs] = await Promise.all([listPlaces(), listContainers(place)]);
       setPlaces(ps);
       setContainers(cs);
-      setError(null);
+      setRefreshError(null);
       setSelected((prev) =>
         prev && cs.some((c) => c.id === prev) ? prev : (cs[0]?.id ?? null),
       );
     } catch (e) {
-      setError(String(e));
+      setRefreshError(String(e));
     }
   }
 
@@ -87,33 +89,36 @@ export function App() {
 
   async function onCreate(e: Event) {
     e.preventDefault();
+    setActionError(null);
     try {
       const info = await createContainer(place, newName);
       setSelected(info.id);
       setTick((n) => n + 1);
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     }
   }
 
   async function onDestroy(id: string) {
+    setActionError(null);
     try {
       await destroyContainer(id);
       if (selected === id) setSelected(null);
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     }
   }
 
   async function onDestroyPlace(id: string) {
     if (!confirm(`Destroy place ${id}?`)) return;
+    setActionError(null);
     try {
       await deletePlace(id);
       if (place === id) setPlace("host");
       setTick((n) => n + 1);
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     }
   }
 
