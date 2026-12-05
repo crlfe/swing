@@ -17,6 +17,8 @@ Next work, pending cleanups, and longer-term direction. Design details live in
       both currently return `501`. Until then, only ordinary HTTP sharing is
       supported.
 - [ ] Complete a UI review and cleanup before alpha.
+      Include live logs/progress for long-running jobs (image build, VM boot,
+      agent startup, store bootstrap) instead of a single status string.
 
 Workspaces are per-container. The agent is expected to have write access to its
 own container workspace; it does not get a shared VM or host workspace.
