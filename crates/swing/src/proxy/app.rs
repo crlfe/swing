@@ -3,6 +3,7 @@ use std::time::Duration;
 use axum::body::Body;
 use http_body_util::{BodyExt, Limited};
 use hyper::header::{self, HeaderValue};
+use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper::{Request as ClientRequest, Response as ClientResponse, StatusCode};
 use hyper_util::rt::TokioIo;
 use swing_channel::Client;
@@ -12,6 +13,7 @@ use tracing::warn;
 use crate::server::{strip_cookie, APP_COOKIE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -42,17 +44,22 @@ pub async fn forward(
 async fn forward_inner(
     client: Client,
     target: Target,
-    request: ClientRequest<Body>,
+    mut request: ClientRequest<Body>,
 ) -> anyhow::Result<ClientResponse<Body>> {
-    let (parts, body) = request.into_parts();
-    let is_upgrade = parts.headers.contains_key(header::UPGRADE);
-    let wants_sse = accepts_event_stream(&parts.headers);
-    if is_upgrade {
+    let is_ws = is_websocket_upgrade(request.headers());
+    if !is_ws && has_upgrade(request.headers()) {
         return Ok(error_response(
             StatusCode::NOT_IMPLEMENTED,
-            "WebSocket sharing is not implemented yet",
+            "only WebSocket upgrades are supported",
         ));
     }
+    let downstream_upgrade = if is_ws {
+        Some(hyper::upgrade::on(&mut request))
+    } else {
+        None
+    };
+    let (parts, body) = request.into_parts();
+    let wants_sse = accepts_event_stream(&parts.headers);
 
     let body = match Limited::new(body, REQUEST_LIMIT).collect().await {
         Ok(body) => body.to_bytes(),
@@ -72,15 +79,15 @@ async fn forward_inner(
             .unwrap_or("/"),
     );
     for (name, value) in parts.headers.iter() {
-        if matches!(
+        let always_skip = matches!(
             name,
             &header::HOST
-                | &header::CONNECTION
-                | &header::UPGRADE
                 | &header::TRANSFER_ENCODING
                 | &header::CONTENT_LENGTH
                 | &header::ACCEPT_ENCODING
-        ) {
+        );
+        let skip_upgrade = !is_ws && matches!(name, &header::CONNECTION | &header::UPGRADE);
+        if always_skip || skip_upgrade {
             continue;
         }
         if name == header::COOKIE {
@@ -130,23 +137,31 @@ async fn forward_inner(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(http_side))
         .await
         .map_err(|e| anyhow::anyhow!("app HTTP handshake failed: {e}"))?;
+    let connection = connection.with_upgrades();
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let response = sender.send_request(request).await?;
+    let mut response = sender.send_request(request).await?;
     let status = response.status();
+    let upstream_upgrade = if is_ws && status == StatusCode::SWITCHING_PROTOCOLS {
+        Some(hyper::upgrade::on(&mut response))
+    } else {
+        None
+    };
+    let preserve_upgrade = upstream_upgrade.is_some();
     let streaming = wants_sse || is_event_stream(response.headers());
     let headers = response.headers().clone();
 
     let mut out = ClientResponse::builder().status(status);
     for (name, value) in headers.iter() {
-        if matches!(
-            name,
-            &header::CONNECTION
-                | &header::TRANSFER_ENCODING
-                | &header::CONTENT_LENGTH
-                | &header::CONTENT_ENCODING
-        ) {
+        let skip_upgrade =
+            !preserve_upgrade && matches!(name, &header::CONNECTION | &header::UPGRADE);
+        if skip_upgrade
+            || matches!(
+                name,
+                &header::TRANSFER_ENCODING | &header::CONTENT_LENGTH | &header::CONTENT_ENCODING
+            )
+        {
             continue;
         }
         if name == header::SET_COOKIE {
@@ -167,6 +182,11 @@ async fn forward_inner(
             }
         }
         out = out.header(name, value);
+    }
+
+    if let (Some(downstream), Some(upstream)) = (downstream_upgrade, upstream_upgrade) {
+        spawn_websocket_bridge(downstream, upstream, pump);
+        return Ok(out.body(Body::empty())?);
     }
 
     if streaming {
@@ -208,6 +228,57 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn spawn_websocket_bridge(
+    downstream: OnUpgrade,
+    upstream: OnUpgrade,
+    pump: tokio::task::JoinHandle<()>,
+) {
+    tokio::spawn(async move {
+        let result = async {
+            let downstream = tokio::time::timeout(UPGRADE_TIMEOUT, downstream)
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for the browser upgrade"))??;
+            let upstream = tokio::time::timeout(UPGRADE_TIMEOUT, upstream)
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for the app upgrade"))??;
+            let mut downstream = TokioIo::new(downstream);
+            let mut upstream: TokioIo<Upgraded> = TokioIo::new(upstream);
+            tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = result {
+            warn!("websocket tunnel failed: {e:#}");
+        }
+        pump.abort();
+    });
+}
+
+fn has_upgrade(headers: &hyper::HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE) || connection_has_token(headers, "upgrade")
+}
+
+fn is_websocket_upgrade(headers: &hyper::HeaderMap) -> bool {
+    connection_has_token(headers, "upgrade")
+        && headers
+            .get(header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+            })
+}
+
+fn connection_has_token(headers: &hyper::HeaderMap, wanted: &str) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case(wanted))
 }
 
 fn accepts_event_stream(headers: &hyper::HeaderMap) -> bool {
@@ -335,5 +406,18 @@ mod tests {
         assert!(accepts_event_stream(&headers));
         let headers = test_headers(&[("accept", "application/json")]);
         assert!(!accepts_event_stream(&headers));
+    }
+
+    #[test]
+    fn detects_websocket_upgrades() {
+        let headers = test_headers(&[
+            ("connection", "keep-alive, Upgrade"),
+            ("upgrade", "websocket"),
+        ]);
+        assert!(has_upgrade(&headers));
+        assert!(is_websocket_upgrade(&headers));
+        let headers = test_headers(&[("connection", "keep-alive"), ("upgrade", "h2c")]);
+        assert!(has_upgrade(&headers));
+        assert!(!is_websocket_upgrade(&headers));
     }
 }
