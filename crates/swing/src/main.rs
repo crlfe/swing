@@ -93,9 +93,10 @@ async fn main() -> Result<()> {
     let runtime_dir = paths::runtime_dir();
     let _lock = InstanceLock::acquire(&runtime_dir)?;
 
-    let supervisor_bin = std::env::var("SWING_SUPERVISOR_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| host_supervisor_bin());
+    let supervisor_bin = match std::env::var("SWING_SUPERVISOR_BIN") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => host_supervisor_bin()?,
+    };
 
     let (client_stream, child_stream) =
         tokio::net::UnixStream::pair().context("creating the supervisor channel")?;
@@ -166,25 +167,45 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn host_supervisor_bin() -> PathBuf {
+fn host_supervisor_bin() -> Result<PathBuf> {
     let dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let candidates = [
+    let mut candidates = Vec::new();
+    for supervisor in [
         dir.join("swing-supervisor"),
         dir.join("guest").join("swing-supervisor"),
-    ];
-    for candidate in &candidates {
-        if candidate.is_file() && supervisor_version(candidate) == Some(VERSION) {
-            return candidate.clone();
+    ] {
+        let executor = supervisor.with_file_name("swing-executor");
+        if supervisor.is_file()
+            && executor.is_file()
+            && binary_version(&supervisor) == Some(VERSION)
+            && binary_version(&executor) == Some(VERSION)
+        {
+            return Ok(supervisor);
         }
+        candidates.push((supervisor, executor));
     }
-    // Let startup fail with the most specific missing/incompatible path.
-    candidates[0].clone()
+
+    let described = candidates
+        .iter()
+        .map(|(supervisor, executor)| {
+            format!(
+                "{} + {}",
+                supervisor.display(),
+                executor.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!(
+        "no compatible swing-supervisor/swing-executor pair (protocol {VERSION}) found; \
+         looked at {described}. Run scripts/build-guest-bin.sh or set SWING_SUPERVISOR_BIN."
+    )
 }
 
-fn supervisor_version(bin: &Path) -> Option<u16> {
+fn binary_version(bin: &Path) -> Option<u16> {
     let output = std::process::Command::new(bin)
         .arg("--protocol-version")
         .output()
