@@ -46,15 +46,11 @@ async fn forward_inner(
 ) -> anyhow::Result<ClientResponse<Body>> {
     let (parts, body) = request.into_parts();
     let is_upgrade = parts.headers.contains_key(header::UPGRADE);
-    let is_sse = parts
-        .headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("text/event-stream"));
-    if is_upgrade || is_sse {
+    let wants_sse = accepts_event_stream(&parts.headers);
+    if is_upgrade {
         return Ok(error_response(
             StatusCode::NOT_IMPLEMENTED,
-            "WebSocket and SSE sharing are not implemented yet",
+            "WebSocket sharing is not implemented yet",
         ));
     }
 
@@ -139,12 +135,8 @@ async fn forward_inner(
     });
     let response = sender.send_request(request).await?;
     let status = response.status();
+    let streaming = wants_sse || is_event_stream(response.headers());
     let headers = response.headers().clone();
-    let body = Limited::new(response.into_body(), RESPONSE_LIMIT)
-        .collect()
-        .await
-        .map_err(|_| anyhow::anyhow!("app response too large or unreadable"))?
-        .to_bytes();
 
     let mut out = ClientResponse::builder().status(status);
     for (name, value) in headers.iter() {
@@ -176,8 +168,67 @@ async fn forward_inner(
         }
         out = out.header(name, value);
     }
+
+    if streaming {
+        let body = response.into_body();
+        let stream = async_stream::stream! {
+            // Keep the tunnel alive while the response body is being read, and
+            // tear it down as soon as the body is dropped.
+            let _pump = AbortOnDrop(pump);
+            let mut body = body;
+            while let Some(frame) = body.frame().await {
+                match frame {
+                    Ok(frame) => {
+                        if let Ok(data) = frame.into_data() {
+                            yield Ok::<_, std::io::Error>(data);
+                        }
+                    }
+                    Err(e) => {
+                        yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
+                        break;
+                    }
+                }
+            }
+        };
+        return Ok(out.body(Body::from_stream(stream))?);
+    }
+
+    let body = Limited::new(response.into_body(), RESPONSE_LIMIT)
+        .collect()
+        .await
+        .map_err(|_| anyhow::anyhow!("app response too large or unreadable"))?
+        .to_bytes();
     pump.abort();
     Ok(out.body(Body::from(body))?)
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn accepts_event_stream(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"))
+}
+
+fn is_event_stream(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
 }
 
 fn sanitize_set_cookie(value: &str) -> Option<String> {
@@ -226,6 +277,17 @@ fn error_response(status: StatusCode, message: &str) -> ClientResponse<Body> {
 mod tests {
     use super::*;
 
+    fn test_headers(pairs: &[(&str, &str)]) -> hyper::HeaderMap {
+        let mut map = hyper::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
     #[test]
     fn strips_reserved_and_domain_cookies() {
         assert_eq!(
@@ -257,5 +319,21 @@ mod tests {
             rewrite_location("/login", "app-abc.swing.localhost", 8000, 3000),
             "/login"
         );
+    }
+
+    #[test]
+    fn detects_event_stream_responses() {
+        let headers = test_headers(&[("content-type", "text/event-stream; charset=utf-8")]);
+        assert!(is_event_stream(&headers));
+        let headers = test_headers(&[("content-type", "text/plain")]);
+        assert!(!is_event_stream(&headers));
+    }
+
+    #[test]
+    fn detects_event_stream_requests() {
+        let headers = test_headers(&[("accept", "text/event-stream")]);
+        assert!(accepts_event_stream(&headers));
+        let headers = test_headers(&[("accept", "application/json")]);
+        assert!(!accepts_event_stream(&headers));
     }
 }
