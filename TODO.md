@@ -13,9 +13,10 @@ Next work, pending cleanups, and longer-term direction. Design details live in
       Random `app-<label>.swing.localhost` hosts are registered per container
       port, authenticated with a host-only `HttpOnly` cookie, and forwarded
       over `ConnectTcp`.
-- [ ] Stream WebSocket upgrades and SSE responses through the shared app proxy;
-      both currently return `501`. Until then, only ordinary HTTP sharing is
-      supported.
+- [x] Stream SSE responses and tunnel WebSocket upgrades through the shared
+      app proxy. Plain responses stay buffered under the existing size cap;
+      event streams and upgraded connections keep the tunnel open until the
+      client or app disconnects.
 - [ ] Complete a UI review and cleanup before alpha.
       Include live logs/progress for long-running jobs (image build, VM boot,
       agent startup, store bootstrap) instead of a single status string.

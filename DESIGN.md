@@ -478,8 +478,11 @@ returns `421 Misdirected Request`.
 - Forwarding uses `ConnectTcp` to `127.0.0.1:<port>` inside the container and
   an HTTP-level reverse proxy, so headers and cookies can be sanitized per
   request. Request bodies are capped at 16 MiB and response bodies at 32 MiB.
-- WebSocket upgrades and SSE responses are not implemented yet and return
-  `501`.
+- SSE responses are streamed instead of collected under the response-size
+  cap, and the `ConnectTcp` tunnel stays open until the body ends.
+- WebSocket upgrades are forwarded through the same tunnel. After the upstream
+  `101`, the browser and app connections are bridged bidirectionally until
+  either side disconnects. Other upgrade protocols are rejected.
 
 ### 8.3 Events
 
