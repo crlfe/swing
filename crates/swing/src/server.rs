@@ -361,13 +361,16 @@ fn host_allowed(headers: &HeaderMap) -> bool {
         .any(|allowed| allowed.eq_ignore_ascii_case(host))
 }
 
-fn origin_allowed(origin: &str) -> bool {
+fn origin_allowed(origin: &str, port: u16) -> bool {
     if origin == "null" {
         return false;
     }
     let Ok(uri) = origin.parse::<axum::http::Uri>() else {
         return false;
     };
+    if uri.scheme_str() != Some("http") || uri.port_u16().unwrap_or(80) != port {
+        return false;
+    }
     uri.host().is_some_and(|host| {
         let host = host.trim_end_matches('.');
         ALLOWED_HOSTS
@@ -376,7 +379,7 @@ fn origin_allowed(origin: &str) -> bool {
     })
 }
 
-fn request_provenance_allowed(headers: &HeaderMap, enforce_fetch_site: bool) -> bool {
+fn request_provenance_allowed(headers: &HeaderMap, enforce_fetch_site: bool, port: u16) -> bool {
     if enforce_fetch_site {
         if let Some(site) = headers.get("sec-fetch-site") {
             match site.to_str() {
@@ -387,7 +390,7 @@ fn request_provenance_allowed(headers: &HeaderMap, enforce_fetch_site: bool) -> 
     }
     if let Some(origin) = headers.get(header::ORIGIN) {
         match origin.to_str() {
-            Ok(origin) if origin_allowed(origin) => {}
+            Ok(origin) if origin_allowed(origin, port) => {}
             _ => return false,
         }
     }
@@ -452,6 +455,14 @@ async fn host_dispatch(State(state): State<AppState>, req: HttpRequest, next: Ne
 }
 
 async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Response {
+    if let Some(site) = req.headers().get("sec-fetch-site") {
+        match site.to_str() {
+            Ok(site) if !site.eq_ignore_ascii_case("cross-site") => {}
+            _ => {
+                return text_response(StatusCode::FORBIDDEN, "cross-site requests are not allowed")
+            }
+        }
+    }
     if let Some(origin) = req.headers().get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
             return text_response(StatusCode::FORBIDDEN, "invalid Origin header");
@@ -636,7 +647,7 @@ async fn auth(State(state): State<AppState>, req: HttpRequest, next: Next) -> Re
     }
     let state_changing = !matches!(req.method(), &Method::GET | &Method::HEAD);
     let websocket = req.headers().contains_key(header::UPGRADE);
-    if !request_provenance_allowed(req.headers(), state_changing || websocket) {
+    if !request_provenance_allowed(req.headers(), state_changing || websocket, state.port) {
         return (
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -1513,27 +1524,32 @@ mod tests {
 
     #[test]
     fn rejects_cross_site_origins() {
-        assert!(origin_allowed("http://swing.localhost:1234"));
-        assert!(origin_allowed("https://localhost"));
-        assert!(origin_allowed("http://127.0.0.1:9"));
-        assert!(!origin_allowed("https://evil.example"));
-        assert!(!origin_allowed("null"));
-        assert!(!origin_allowed("not a uri"));
+        assert!(origin_allowed("http://swing.localhost:1234", 1234));
+        assert!(origin_allowed("http://localhost:1234", 1234));
+        assert!(origin_allowed("http://127.0.0.1:1234", 1234));
+        assert!(!origin_allowed("https://swing.localhost:1234", 1234));
+        assert!(!origin_allowed("http://swing.localhost:1235", 1234));
+        assert!(!origin_allowed("http://evil.example:1234", 1234));
+        assert!(!origin_allowed("null", 1234));
+        assert!(!origin_allowed("not a uri", 1234));
     }
 
     #[test]
     fn rejects_cross_site_provenance() {
         assert!(!request_provenance_allowed(
             &headers(&[("sec-fetch-site", "cross-site")]),
-            true
+            true,
+            1234
         ));
         assert!(!request_provenance_allowed(
             &headers(&[("origin", "https://evil.example")]),
-            false
+            false,
+            1234
         ));
         assert!(request_provenance_allowed(
             &headers(&[("sec-fetch-site", "cross-site")]),
-            false
+            false,
+            1234
         ));
         assert!(request_provenance_allowed(
             &headers(&[
@@ -1541,6 +1557,7 @@ mod tests {
                 ("origin", "http://swing.localhost:1234"),
             ]),
             true,
+            1234,
         ));
     }
 
