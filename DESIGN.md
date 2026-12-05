@@ -19,7 +19,7 @@ or network access and for bootstrapping.
 - Start a QEMU VM from a Nix-built image, with no network interface.
 - Run bwrap containers inside the VM and on the host, through one interface.
 - Bootstrap a Swing-managed Nix store using the official Nix binary tarball.
-- Build and promote packages into that store, including the VM image itself.
+- Build and promote packages into that store, including the disk image itself.
 - A web UI that browses and edits files inside a container.
 - All bootstrap, build, and test flows runnable without QEMU.
 
@@ -31,25 +31,31 @@ or network access and for bootstrapping.
 - Network egress filtering.
 - macOS/Windows hosts.
 - GPU passthrough.
-- SSH/remote places.
+- SSH/remote nodes.
 
 ## 3. Terminology
 
 | Term | Meaning |
 | --- | --- |
-| **Place** | Where a supervisor runs: `host`, `vm`, or (future) `ssh`. |
-| **Supervisor** | Singleton process per place. Owns container lifecycle and multiplexes the channel. |
+| **Node** | Where containers run: the local physical node (`host`) or a virtual node. SSH physical nodes are future work. |
+| **Physical node** | A machine Swing connects to directly. Containers share its kernel. |
+| **Virtual node** | A Swing-managed QEMU microVM. Containers run inside it. |
+| **Supervisor** | Singleton process per node. Owns container lifecycle and multiplexes the channel. |
 | **Executor** | Per-container process, PID 1 inside bwrap. Serves filesystem, exec, and PTY requests. |
 | **Container** | One bwrap sandbox plus its executor. |
-| **Tier** | Isolation level: `container` (shared host kernel) or `vm+container`. |
-| **Store** | The Swing-managed Nix store. Host-tier containers get a session store; guest-tier containers get the guest store read-only. |
+| **Node kind** | `physical` or `virtual`; the isolation boundary for containers on that node. |
+| **Store** | The Swing-managed Nix store. Physical-node containers get a session store; virtual-node containers get the guest store read-only. |
 | **Base** | The authoritative read-only portion of the host store. |
-| **Session store** | A per-container hardlink tree over base, used on the host tier. |
+| **Session store** | A per-container hardlink tree over base, used on a physical node. |
 | **Promotion** | Copying paths from a session store into base, with policy checks. |
 | **Guest daemon** | The VM's `nix-daemon`, which owns the guest store and runs sandboxed builds. |
-| **Image** | A NixOS raw (GPT/EFI) image in the store, identified by its store path. |
+| **Disk image** | A bootable NixOS raw (GPT/EFI) image in the store, identified by its store path. It boots a virtual node. |
+| **Container image** | An OCI root filesystem image. Not supported yet. |
+| **Rootfs closure** | A Nix store closure bound at `/` inside a container. |
+| **Ingress route** | A hostname-to-container-port HTTP route under `swing.localhost`, with per-route authentication. |
+| **Egress proxy** | A host-mediated outbound path for a container. Today this is only the model API. |
 
-## 4. Threat model and isolation tiers
+## 4. Threat model and node kinds
 
 Two adversaries:
 
@@ -59,26 +65,26 @@ Two adversaries:
 2. Untrusted LLM agents. Assumed adversarial: prompt-injected by repository
    content, capable of deliberate exfiltration or host attack.
 
-| Tier | Boundary | Is adversarial code acceptable? |
+| Node kind | Boundary | Is adversarial code acceptable? |
 | --- | --- | --- |
-| `container` | bwrap: namespaces, ro binds, cgroup limits, dropped capabilities | **No.** Shared kernel; a kernel bug escapes to the host. |
-| `vm+container` | QEMU microVM, then bwrap inside | Yes. VM is the security boundary. |
+| `physical` | bwrap: namespaces, ro binds, cgroup limits, dropped capabilities | **No.** Shared kernel; a kernel bug escapes to the host. |
+| `virtual` | QEMU microVM, then bwrap inside | Yes. The VM is the security boundary. |
 
 Rules:
 
-- The container tier is for the human developer, semi-trusted workloads that
+- The physical node is for the human developer, semi-trusted workloads that
   need network or devices (Nix downloads, GPU inference), and bootstrapping.
   It uses a private hardlink session store and local Nix with the userns
   sandbox enabled; the container is still the only boundary, its session
   database is writable, and promotion is explicit.
-- Host-tier containers intentionally retain broad hardware access so local
+- Physical-node containers intentionally retain broad hardware access so local
   inference can use the host CPU, memory, and selected devices. They can read
   host-global `/proc` data and the host `/etc`, and may access `/dev/kvm`.
-  Fingerprinting is accepted for this tier. Sanitization is workload-dependent
+  Fingerprinting is accepted on physical nodes. Sanitization is workload-dependent
   and tracked in [TODO.md](TODO.md).
-- Any adversarial agent or untrusted project runs `vm+container`. The supervisor
-  enforces this from the tier field; the UI displays the tier of every session.
-- In the VM tier the guest `nix-daemon` owns the store, database, and log and
+- Any adversarial agent or untrusted project runs `virtual`. The supervisor
+  enforces this from the node kind; the UI displays the node kind of every session.
+- In a virtual node the guest `nix-daemon` owns the store, database, and log and
   runs sandboxed builds. Containers are unprivileged (uid 1000) daemon clients
   with a read-only store; they cannot write the store or forge build metadata.
 - The VM has no NIC. All traffic crosses the virtio-serial channel to the host.
@@ -109,30 +115,30 @@ Executors never dial out.
 - `swing` — CLI and HTTP server. Owns the event log, VM lifecycle, and the
   authoritative store. Takes a single-instance lock at
   `$XDG_RUNTIME_DIR/swing/lock`.
-- `swing-supervisor` — one per place. Started by `swing` as a child on the host,
+- `swing-supervisor` — one per node. Started by `swing` as a child on the host,
   or as a systemd unit in the VM. Accepts container lifecycle commands, spawns
   `swing-executor` inside bwrap, and muxes stream IDs.
 - `swing-executor` — one per container. Receives sandbox specs, execs commands,
   serves the filesystem API, and reports exits.
 
-The host tier and VM tier run the same supervisor and executor binaries, so
+Physical and virtual nodes run the same supervisor and executor binaries, so
 there is exactly one code path for container behavior.
 
-### 5.2 Places and backends
+### 5.2 Nodes and backends
 
-A place is addressed by:
+A node is addressed by:
 
 ```rust
-enum Place {
+enum Node {
     Host,
     Vm { image: StorePath },
     // Ssh { target: String },  // post-prototype
 }
 ```
 
-`swing` obtains a channel to a place's supervisor through a transport:
+`swing` obtains a channel to a node's supervisor through a transport:
 
-| Place | Transport |
+| Node | Transport |
 | --- | --- |
 | Host | inherited socketpair end, fd 3 (`--control-fd 3`) |
 | VM | virtio-serial port `swing.control` |
@@ -200,11 +206,11 @@ Stream types:
 
 | Type | Direction | Purpose |
 | --- | --- | --- |
-| `Control` | swing ↔ supervisor | Create/destroy/list containers, place status |
+| `Control` | swing ↔ supervisor | Create/destroy/list containers, node status |
 | `Fs` | swing → executor | List, stat, read, write, mkdir, rename, remove |
 | `Exec` | swing → executor | Spawn, PTY, stdin, stdout, stderr, resize, exit |
 | `Store` | supervisor → swing | Promotion requests and results |
-| `Event` | supervisor → swing | Container/place state changes |
+| `Event` | supervisor → swing | Container/node state changes |
 
 Flow control is in-process backpressure: bounded per-stream queues block the
 producer instead of dropping frames. `CREDIT_WINDOW`/`WindowUpdate` are reserved
@@ -221,7 +227,7 @@ started.
 - Spawns executors via bwrap (see 5.5) and routes `Fs`/`Exec` streams to them.
 - Enforces per-container cgroup v2 limits: `pids.max`, `memory.max`,
   `cpu.max`, and an I/O weight. Limits are best-effort: the unprivileged host
-  tier usually cannot create cgroups, while the root guest tier can.
+  physical node usually cannot create cgroups, while the root virtual node can.
 - Owns container teardown: kill cgroup, unmount overlay, remove runtime dirs.
 - `--die-with-parent` on every bwrap invocation; the supervisor itself exits if
   its channel closes.
@@ -236,13 +242,13 @@ bwrap --unshare-all --die-with-parent --new-session \
       --proc /proc --dev /dev --tmpfs /tmp \
       --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib ...
       --ro-bind /run/current-system/sw /run/current-system/sw   # NixOS guest
-      --bind <session-nix> /nix          # host tier
+      --bind <session-nix> /nix          # physical node
       --dir /run/swing --bind <runtime> /run/swing \
       --dir /workspace --bind <workspace> /workspace \
       -- /run/swing/bin/swing-executor
 ```
 
-- `--unshare-all` includes the network namespace. The bootstrap tier opts out
+- `--unshare-all` includes the network namespace. The bootstrap mode opts out
   with `--share-net`; ordinary containers never do.
 - Host toolchain directories are bound read-only when they exist. This is the
   P1 rootfs. Replacing it with a minimal Nix-built closure is a hardening step,
@@ -279,9 +285,9 @@ keep their baked-in `/nix/store/...` prefixes; no rewriting.
 
 ### 6.2 Layers
 
-The two tiers use different store models.
+Physical and virtual nodes use different store models.
 
-**Host tier (semi-trusted).** Each container gets a private session tree at
+**Physical node (semi-trusted).** Each container gets a private session tree at
 `run/<id>/nix`, bound at `/nix`, materialized from base at container start:
 
 - `store/`: hardlinks of every base store path. Store paths are immutable, so
@@ -294,19 +300,19 @@ The session is discarded on teardown. Nix runs in single-user mode with
 for each build, so the sandbox works inside bwrap even though bwrap has dropped
 all capabilities. The build sees the store and a private `/tmp`, not the
 container's workspace, the host filesystem, or the network. This needs
-unprivileged user namespaces on the host. Image builds no longer opt out: the
+unprivileged user namespaces on the host. Disk image builds no longer opt out: the
 repart image is built by `systemd-repart` in the same sandbox.
 (`SWING_NO_SANDBOX=1` remains available for exceptional builds.)
 
 The session store and its database remain writable by the container, so
-promotion is still an explicit trust decision: the host tier is for
+promotion is still an explicit trust decision: the physical node is for
 semi-trusted workloads, not adversarial ones. Promotion is explicit. Keeping
 the database in the same writable tree avoids the "path exists but is not
 registered" failure mode of a shared DB over a different store. The hardlink
 farm costs O(store paths) per container start; that is acceptable for the
-bootstrap/build tier.
+bootstrap/build mode.
 
-**Guest tier (adversarial).** The guest's `nix-daemon` owns `/nix/store`, the
+**Virtual node (adversarial).** The guest's `nix-daemon` owns `/nix/store`, the
 database, and the log. Containers run as the unprivileged `swing` user (uid
 1000), mount `/nix/store` read-only, and bind the daemon socket read-only. The
 client uses `NIX_REMOTE=daemon`.
@@ -337,13 +343,13 @@ uniformity, but its writes to base are gated on verification, not on the
 sandbox. Ordinary workload containers never write base.
 
 A repo checkout performs this full bootstrap on first run. A release ships a
-prebuilt VM image and a minimal base store; `swing` verifies a manifest and
+prebuilt disk image and a minimal base store; `swing` verifies a manifest and
 skips the download.
 
 ### 6.4 Promotion
 
-Promotion applies to the host tier, where a container has its own session
-store. Guest-tier builds are done by the daemon and are not promoted.
+Promotion applies to the physical node, where a container has its own session
+store. Virtual-node builds are done by the daemon and are not promoted.
 
 1. The caller sends `Promote { container, paths }` to the supervisor.
 2. Validation:
@@ -361,9 +367,9 @@ P1 rejects any promotion that would replace an existing base store path. All
 promotions are logged as events. Gate hooks (tests, approvals, signatures)
 attach at step 2 later.
 
-### 6.5 VM images
+### 6.5 disk images
 
-The VM image is a NixOS raw GPT/EFI image built with `systemd-repart` inside a
+The disk image is a NixOS raw GPT/EFI image built with `systemd-repart` inside a
 container and promoted like any other derivation, so `ImageId` is its store
 path. The repart build runs entirely in the Nix sandbox: no inner VM and no
 device access. It copies the store closure into the root partition; a oneshot
@@ -430,11 +436,11 @@ http://swing.localhost:<port>/?token=<base64url>
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/api/session` | Exchange token for cookie |
-| `GET` | `/api/places` | List places and status |
-| `POST` | `/api/places` | Create a place (host or vm) |
-| `DELETE` | `/api/places/:id` | Destroy a place and its containers |
-| `GET` | `/api/places/:id/containers` | List containers |
-| `POST` | `/api/places/:id/containers` | Create a container from a spec |
+| `GET` | `/api/nodes` | List nodes and status |
+| `POST` | `/api/nodes` | Create a virtual node |
+| `DELETE` | `/api/nodes/:id` | Destroy a node and its containers |
+| `GET` | `/api/nodes/:id/containers` | List containers |
+| `POST` | `/api/nodes/:id/containers` | Create a container from a spec |
 | `DELETE` | `/api/containers/:id` | Destroy a container |
 | `GET` | `/api/containers/:id/fs?path=` | List a directory |
 | `GET` | `/api/containers/:id/fs/content?path=` | Read a file |
@@ -445,35 +451,35 @@ http://swing.localhost:<port>/?token=<base64url>
 | `GET` | `/api/events` | SSE stream of events |
 | `GET` | `/api/audit` | Full in-memory event log |
 | `POST` | `/api/bootstrap` | Bootstrap the store |
-| `POST` | `/api/images` | Build the VM image |
+| `POST` | `/api/disk-images` | Build the disk image |
 | `POST` | `/api/containers/:id/promote` | Promote paths from a container |
-| `POST` | `/api/containers/:id/shares` | Register an in-container HTTP port |
-| `GET` | `/api/shares` | List shared app hosts |
-| `DELETE` | `/api/shares/:host` | Remove a shared app host |
+| `POST` | `/api/containers/:id/ingress` | Register an in-container HTTP port |
+| `GET` | `/api/ingress` | List ingress routes |
+| `DELETE` | `/api/ingress/:host` | Remove an ingress route |
 
 `/api/audit` and the SSE stream may contain any sensitive data the container
 or agent has had access to, including command arguments, filesystem paths,
 and store paths. Treat them as sensitive container data.
 
-### 8.2.1 Shared app hosts
+### 8.2.1 Ingress routes
 
-An in-container HTTP server can be shared at a random
+An in-container HTTP server can be exposed at a random
 `app-<label>.swing.localhost:<port>` host. The host dispatcher checks `Host`
 before control-plane auth: `swing.localhost` and the loopback aliases use the
-control router, registered app hosts use the app proxy, and everything else
+control router, registered ingress hosts use the ingress proxy, and everything else
 returns `421 Misdirected Request`.
 
-- Creating a share returns a one-time `/_swing/auth?token=...` URL.
-- The exchange sets a host-only `swing_app_session` cookie (`HttpOnly;
+- Creating an ingress route returns a one-time `/_swing/ingress/auth?token=...` URL.
+- The exchange sets a host-only `swing_ingress_session` cookie (`HttpOnly;
   SameSite=Strict; Path=/`) and redirects to `/`. No `Domain` attribute is
-  used, so the cookie cannot reach `swing.localhost` or another app host.
+  used, so the cookie cannot reach `swing.localhost` or another ingress host.
 - The proxy validates the cookie on every request, then removes it from the
-  `Cookie` header before forwarding. The app process never sees it.
-- App `Set-Cookie` headers drop the reserved name and any `Domain` attribute,
-  so an app cannot target the parent domain or the control plane.
-- App hosts get only neutral response hardening (`X-Content-Type-Options:
+  `Cookie` header before forwarding. The ingress target never sees it.
+- Target `Set-Cookie` headers drop the reserved name and any `Domain` attribute,
+  so a container cannot target the parent domain or the control plane.
+- Ingress hosts get only neutral response hardening (`X-Content-Type-Options:
   nosniff`); the control-plane CSP and framing rules do not apply.
-- `Origin`, when present, must equal the app's own origin. Cross-app requests
+- `Origin`, when present, must equal the route's own origin. Cross-route requests
   are rejected even though all subdomains are same-site.
 - Forwarding uses `ConnectTcp` to `127.0.0.1:<port>` inside the container and
   an HTTP-level reverse proxy, so headers and cookies can be sanitized per
@@ -496,9 +502,9 @@ enum Event {
     ServerStarted { version: String },
     BootstrapStarted,
     BootstrapFinished { store_entries: u64 },
-    PlaceCreated { place: PlaceId, tier: Tier },
-    PlaceExited { place: PlaceId, status: ExitStatus },
-    ContainerCreated { container: ContainerId, place: PlaceId },
+    NodeCreated { node: NodeId, kind: NodeKind },
+    NodeExited { node: NodeId, status: ExitStatus },
+    ContainerCreated { container: ContainerId, node: NodeId, node_kind: NodeKind },
     ContainerExited { container: ContainerId, code: i32 },
     StoreWrite { path: StorePath, container: ContainerId },
     PromotionRequested { paths: Vec<StorePath> },
@@ -512,29 +518,29 @@ a sink, not restructuring callers.
 
 ## 9. State and lifecycle
 
-- `swing` owns all lifetime. Killing `swing` tears down every place and
+- `swing` owns all lifetime. Killing `swing` tears down every node and
   container. There is no reattach in P1.
 - A single-instance lock prevents two servers.
-- Places are referenced by stable IDs for the lifetime of the process.
+- Nodes are referenced by stable IDs for the lifetime of the process.
 - Container specs are immutable after creation; changing one means recreate.
 
 ## 10. Prototype 1 demo
 
 1. `swing` starts, prints a URL; the browser opens to an empty dashboard.
 2. The user bootstraps the store; the event log shows progress.
-3. The user creates a host-tier network-enabled container and builds the VM
-   image in it; the image is promoted into the store.
-4. The user creates a VM place from that image; the VM boots with no NIC.
-5. The user creates a container inside the VM and browses, edits, creates, and
+3. The user creates a physical-node network-enabled container and builds the
+   disk image in it; the image is promoted into the store.
+4. The user creates a virtual node from that image; it boots with no NIC.
+5. The user creates a container inside the virtual node and browses, edits, creates, and
    deletes files in `/workspace`.
-6. Every session displays its tier; the store panel shows promoted paths.
+6. Every session displays its node kind; the store panel shows promoted paths.
 
 ## 11. Prototype 1 milestones
 
 **M0 — Skeleton.**
 Rust workspace, `swing` server with token/cookie auth, Preact dashboard, SWP
 framing, host supervisor, executor, exec with streamed stdio, event log.
-*Done:* launch `uname -a` in a host-tier container from the browser and see
+*Done:* launch `uname -a` in a physical-node container from the browser and see
 output; no QEMU involved.
 
 **M1 — Bootstrap and store.**
@@ -550,13 +556,13 @@ no NIC, start `swing-supervisor` in the guest, create a container there.
 QEMU.
 
 **M3 — File browser.**
-Capability-based fs API, rw browsing and editing in both tiers, binary/text
+Capability-based fs API, rw browsing and editing on both node kinds, binary/text
 handling, streaming.
 *Done:* reads and writes round-trip in a VM container; a path-escape attempt is
 refused and logged.
 
 **M4 — Hardening and verification (implemented).**
-Tier badges and enforcement stubs, single-instance lock, teardown on exit,
+Node-kind badges and enforcement stubs, single-instance lock, teardown on exit,
 promotion logging, test suite, developer README.
 *Done:* the test plan below passes, with QEMU-dependent tests separable.
 
@@ -575,7 +581,7 @@ store path validation; event folding.
 - Killing `swing` leaves no bwrap or overlay processes.
 
 **Integration, QEMU.**
-- VM boots from a promoted image with no NIC.
+- A virtual node boots from a promoted image with no NIC.
 - Supervisor handshake and container creation over virtio-serial.
 - File browser round-trip inside the VM.
 - Teardown removes the overlay disk.
@@ -604,10 +610,10 @@ The README mirrors this section and adds the exact install commands.
 - Workspace modes: live share versus copy-and-diff for adversarial agents.
 - Egress filtering for network-enabled containers.
 - Persistence and reattach; SQLite schema.
-- GPU device exposure and its effect on the container-tier threat model.
+- GPU device exposure and its effect on the physical-node threat model.
 - Per-container disk quotas and a bwrap seccomp deny-list (QEMU's seccomp
   sandbox is enabled; container seccomp is still deferred).
-- Remote (SSH) places and their secret handling.
+- Remote (SSH) nodes and their secret handling.
 
 ## 15. Roadmap
 

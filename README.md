@@ -18,12 +18,12 @@ underway with an interactive PTY terminal.
   capability-based filesystem API, and interactive PTY sessions.
 - Swing-managed Nix store: bootstrap from the official Nix binary tarball,
   per-container session stores, and explicit promotion into the base store.
-- QEMU VM places booted from a Nix-built image, with no network interface and
+- QEMU virtual nodes booted from a Nix-built image, with no network interface and
   the control channel carried over virtio-serial.
 - Multiple containers per VM with separate workspaces, read-only host views,
   private network namespaces, and best-effort cgroup v2 limits.
-- Preact web UI: places, containers, command runner, xterm.js terminal, file
-  browser, store bootstrap, promotion, image build, and VM boot.
+- Preact web UI: nodes, containers, command runner, xterm.js terminal, file
+  browser, store bootstrap, promotion, disk image build, and virtual-node boot.
 
 The red-team suite checks host-secret isolation, capabilities, read-only
 mounts, path and symlink escapes, network isolation, cross-container access,
@@ -33,7 +33,7 @@ mount denial, and audit logging.
 
 - Linux with user namespaces enabled and a working `bubblewrap` (>= 0.8).
 - Kernel >= 5.11 for unprivileged overlayfs; 6.1+ recommended.
-- `/dev/kvm` for the QEMU-backed VM tier and its tests.
+- `/dev/kvm` for the QEMU-backed virtual node and its tests.
 - Rust (stable) and Node + pnpm for the web app.
 
 Some distributions restrict unprivileged user namespaces (AppArmor on Ubuntu
@@ -55,7 +55,7 @@ cargo build
 
 For release artifacts, use `./scripts/build-release.sh` instead of
 `cargo build --release`. It remaps the build host's paths out of the host and
-guest binaries, so distributed executables and the VM image do not reveal the
+guest binaries, so distributed executables and the disk image do not reveal the
 build user or workspace layout.
 
 ## Run
@@ -93,30 +93,30 @@ containers. The host does not need Nix installed.
    pinned official Nix binary tarball, verifies its SHA-256, extracts it into
    the base store, and registers the store database inside a bwrap helper.
 2. Create a container with unrestricted network to fetch or build packages.
-   Host-tier containers get a private session store: base paths are hardlinked
-   and the database is copied, so writes never touch base. Guest-tier
+   Physical-node containers get a private session store: base paths are hardlinked
+   and the database is copied, so writes never touch base. Virtual-node
    containers use the VM's daemon instead (see below).
 3. Promote a path with `POST /api/containers/:id/promote` (or the UI). The
    supervisor exports it from the session and imports it into base, rejecting
    any attempt to replace an existing base path.
 4. Offline containers then see the promoted path.
 
-Host-tier containers run single-user Nix with `sandbox = true` and
+Physical-node containers run single-user Nix with `sandbox = true` and
 `sandbox-fallback = false`. Nix creates a user namespace for each build, so the
 sandbox works inside bwrap even though bwrap has dropped all capabilities. The
 build sees the store and a private `/tmp`, not the container's workspace, the
 host filesystem, or the network. This requires unprivileged user namespaces on
-the host. Image builds use the same sandbox; `SWING_NO_SANDBOX=1` remains
-available for exceptional host-tier builds that need extra devices.
+the host. Disk image builds use the same sandbox; `SWING_NO_SANDBOX=1` remains
+available for exceptional physical-node builds that need extra devices.
 
-The host-tier session store is a hardlink farm. Store paths are immutable, so
+The physical-node session store is a hardlink farm. Store paths are immutable, so
 this is safe; the tradeoff is O(paths) work per container start. The session
-database is still writable by the container, so host-tier promotion remains a
-semi-trusted path; use the VM tier for adversarial projects.
+database is still writable by the container, so physical-node promotion remains a
+semi-trusted path; use the virtual node for adversarial projects.
 
 ## Guest builds
 
-In the VM tier the guest's `nix-daemon` owns `/nix/store`, the database, and the
+In the virtual node the guest's `nix-daemon` owns `/nix/store`, the database, and the
 log, and performs the sandboxed builds. Containers run as uid 1000, see
 `/nix/store` read-only, bind the daemon socket, and use `NIX_REMOTE=daemon`.
 They cannot write the store or the database, and untrusted clients cannot
@@ -124,11 +124,11 @@ disable the sandbox. The daemon's sandbox has no network and does not see the
 container's workspace. The guest store is shared by containers in the VM, so
 use separate VMs for trust or confidentiality boundaries.
 
-## VM places
+## Virtual nodes
 
-The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
+The disk image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
 `swing-supervisor`, `nix-daemon`, and `bubblewrap`. It is built with
-`systemd-repart` inside the host-tier Nix sandbox — no inner VM and no
+`systemd-repart` inside the physical-node Nix sandbox — no inner VM and no
 `make-disk-image` — then promoted into the base store like any other derivation.
 
 1. Build statically linked guest binaries:
@@ -146,13 +146,13 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
    `web/dist` automatically. Set `SWING_SKIP_ASSETS=1` to skip both, or
    `SWING_SKIP_GUEST_BUILD=1` / `SWING_SKIP_WEB_BUILD=1` to skip one.
 
-2. Click **Build image** (or `POST /api/images`). This builds the repart image
+2. Click **Build disk image** (or `POST /api/disk-images`). This builds the repart image
    inside a container, then promotes the resulting store path. Expect a few
    minutes and a few GB on first run. The output is a store directory
    containing `swing.raw`.
 
-3. Click **Boot VM** with the image path (or `POST /api/places` with
-   `{"tier":"vm_container","image":"/nix/store/...-swing"}`). The VM boots with
+3. Click **Boot virtual node** with the image path (or `POST /api/nodes` with
+   `{"kind":"virtual","image":"/nix/store/...-swing"}`). The virtual node boots with
    an ephemeral qcow2 overlay over the raw image, no NIC, a virtio-serial port
    named `swing.control`, and a serial console log under the data directory.
    Booting the EFI image needs OVMF; `swing` looks for it under
@@ -163,30 +163,30 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
    The image includes `opencode` 2.4.1; use the **Agent** button or run
    `XDG_CONFIG_HOME=/etc SWING_MODEL_TOKEN=swing-proxy opencode --standalone`.
    Set `OPENCODE_API_KEY` in the host environment before starting `swing`; the
-   model proxy injects it on the host and the container never sees it.
+   model egress proxy injects it on the host and the container never sees it.
 
 ## Test
 
 ```sh
 cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
-./scripts/share-smoke.sh  # shared HTTP, SSE, WebSocket, and cookie checks
+./scripts/ingress-smoke.sh  # ingress HTTP, SSE, WebSocket, and cookie checks
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
-SWING_IMAGE=/path/to/swing.raw ./scripts/m2-smoke.sh  # boot a VM and use it
-SWING_IMAGE=/path/to/swing.raw ./scripts/m3-smoke.sh  # two containers, isolation
-SWING_IMAGE=/path/to/swing.raw ./scripts/m4-redteam.sh  # hardening checks
-SWING_IMAGE=/path/to/swing.raw ./scripts/daemon-smoke.sh  # guest daemon builds
+SWING_DISK_IMAGE=/path/to/swing.raw ./scripts/m2-smoke.sh  # boot a virtual node and use it
+SWING_DISK_IMAGE=/path/to/swing.raw ./scripts/m3-smoke.sh  # two containers, isolation
+SWING_DISK_IMAGE=/path/to/swing.raw ./scripts/m4-redteam.sh  # hardening checks
+SWING_DISK_IMAGE=/path/to/swing.raw ./scripts/daemon-smoke.sh  # guest daemon builds
 ```
 
-`smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `share-smoke.sh`
-uses the host tier and needs Python 3 for its test servers. `m1-smoke.sh`
+`smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `ingress-smoke.sh`
+uses the physical node and needs Python 3 for its test servers. `m1-smoke.sh`
 exercises the real sandbox path and downloads Nix on first run.
 
 ## Layout
 
 ```
 crates/swing-core        protocol, frame codec, shared types, events
-crates/swing-supervisor  per-place container lifecycle and stream routing
+crates/swing-supervisor  per-node container lifecycle and stream routing
 crates/swing-executor    per-container fs/exec server (PID 1 inside bwrap)
 crates/swing             CLI + localhost HTTP server + web assets
 web                      Vite + Preact UI
@@ -198,7 +198,7 @@ scripts/smoke.sh         M0 end-to-end check
 Frames are `[len u32][stream u32][type u16][payload]`, big-endian, maximum
 4 MiB, with `postcard`-encoded payloads. `swing-channel` multiplexes logical
 streams over any byte stream: an inherited fd on the host, virtio-serial in the
-VM tier, and stdio for a future SSH place. See [DESIGN.md](DESIGN.md) §5.3.
+virtual node, and stdio for a future SSH node. See [DESIGN.md](DESIGN.md) §5.3.
 
 ## Isolation inside a VM
 
@@ -206,7 +206,7 @@ Each container gets its own workspace bind, its own PID/network/IPC/UTS/mount
 namespaces, and a read-only view of the host toolchain. Containers cannot see
 one another's workspaces, and the VM has no NIC. The supervisor applies cgroup
 v2 limits (`memory.max`, `pids.max`, `cpu.max`) when it can create a cgroup;
-the host tier usually cannot, the root guest tier can.
+the physical node usually cannot, the root virtual node can.
 
 ## Hardening
 
@@ -235,9 +235,9 @@ The `/tmp` directories used by the smoke scripts are only ephemeral test state.
 
 ## Security notes
 
-- The container tier shares the host kernel and is not an adversarial boundary.
-  Adversarial agents and untrusted projects require the `vm+container` tier.
-- Host-tier containers intentionally retain broad hardware access for local
+- The physical node uses the host kernel and is not an adversarial boundary.
+  Adversarial agents and untrusted projects require a virtual node.
+- Physical-node containers intentionally retain broad hardware access for local
   inference: they can read host-global `/proc` data (CPU, memory, disks, kernel
   build identity) and the host `/etc` (including local user names), and may
   access `/dev/kvm`. This is accepted for semi-trusted host containers;
