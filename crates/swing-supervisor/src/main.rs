@@ -809,8 +809,19 @@ async fn create_container(
     };
 
     // The guest containers run as the unprivileged `swing` user so the Nix
-    // daemon sees an untrusted client, not root.
+    // daemon sees an untrusted client, not root. bwrap itself also runs as
+    // that user, so every shared parent directory must be traversable before
+    // it can bind the workspace and runtime paths.
     if guest_store {
+        use std::os::unix::fs::MetadataExt;
+        // On a host where the data directory is already owned by the
+        // container user, its 0700 mode is sufficient. In a guest the
+        // supervisor is root, so shared parents need traversal permission
+        // before bwrap drops to uid 1000.
+        if std::fs::metadata(&data_dir)?.uid() != 1000 {
+            make_ancestors_traversable(&workspace, &data_dir)?;
+            make_ancestors_traversable(&runtime_dir, &data_dir)?;
+        }
         chown_recursive(&workspace, 1000, 1000);
         chown_recursive(&runtime_dir, 1000, 1000);
     }
@@ -1197,6 +1208,26 @@ fn chown_recursive(path: &Path, uid: u32, gid: u32) {
     }
 }
 
+/// Let the unprivileged container user traverse the shared data directories
+/// without letting it list them. Leaf directories keep their own, tighter
+/// permissions and are still owned by the container user.
+fn make_ancestors_traversable(path: &Path, stop: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if !dir.starts_with(stop) {
+            break;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+            .with_context(|| format!("making {} traversable", dir.display()))?;
+        if dir == stop {
+            break;
+        }
+        current = dir.parent();
+    }
+    Ok(())
+}
+
 fn helper(layout: &Layout) -> Command {
     let mut cmd = Command::new("bwrap");
     cmd.arg("--unshare-all")
@@ -1365,5 +1396,19 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn shared_ancestors_are_traversable_but_not_listable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let nested = root.join("workspaces").join("one");
+        std::fs::create_dir_all(&nested).unwrap();
+        make_ancestors_traversable(&nested, &root).unwrap();
+        for dir in [&root, &root.join("workspaces")] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o711, "{}", dir.display());
+        }
     }
 }

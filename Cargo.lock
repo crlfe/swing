@@ -1617,6 +1617,7 @@ dependencies = [
  "swing-channel",
  "swing-core",
  "swing-store",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
