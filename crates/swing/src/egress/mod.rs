@@ -12,13 +12,14 @@ use hyper::{Request as HttpRequest, Response as HttpResponse, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reqwest::Client as Upstream;
 use swing_channel::Client;
-use swing_core::{Kind, Request, Response, StreamData, TokenNotice};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use swing_core::{Kind, Request, Response, TokenNotice};
+
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-pub mod ingress;
+use crate::tunnel::frame_text;
+
 pub mod model;
 
 const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
@@ -27,9 +28,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Shared settings for a host-side proxy exposed to a container.
+/// Settings for the host-side model egress proxy.
 #[derive(Clone)]
-pub struct ProxyConfig {
+pub struct ModelEgressConfig {
     pub port: u16,
     pub upstream: Arc<str>,
     pub model: Arc<str>,
@@ -37,12 +38,12 @@ pub struct ProxyConfig {
     pub user_agent: Arc<str>,
 }
 
-/// Start a per-container loopback listener and serve the proxy over accepted
-/// streams. Returns once the listener is ready.
-pub async fn start(
+/// Start the per-container model egress proxy over accepted streams.
+/// Returns once the listener is ready.
+pub async fn start_model(
     client: Client,
     container: String,
-    config: ProxyConfig,
+    config: ModelEgressConfig,
 ) -> Result<JoinHandle<()>> {
     let mut listener = client
         .open_stream(&Request::ListenTcp {
@@ -50,23 +51,26 @@ pub async fn start(
             port: config.port,
         })
         .await
-        .context("opening the proxy listener")?;
+        .context("opening the model egress listener")?;
 
     loop {
         match listener.recv().await {
             Some(frame) if frame.kind == Kind::Resp => match frame.decode::<Response>() {
                 Ok(Response::Listening { port }) => {
-                    info!(container = %container, port, "proxy listening");
+                    info!(container = %container, port, "model egress listening");
                     break;
                 }
                 Ok(other) => bail!("unexpected listener response {other:?}"),
                 Err(e) => return Err(e).context("decoding listener response"),
             },
             Some(frame) if frame.kind == Kind::Err => {
-                bail!("opening proxy listener failed: {}", frame_text(&frame));
+                bail!(
+                    "opening model egress listener failed: {}",
+                    frame_text(&frame)
+                );
             }
             Some(_) => continue,
-            None => bail!("executor closed the proxy listener"),
+            None => bail!("executor closed the model egress listener"),
         }
     }
 
@@ -119,12 +123,12 @@ pub async fn start(
                         )
                         .await
                         {
-                            warn!("proxy connection ended: {e:#}");
+                            warn!("model egress connection ended: {e:#}");
                         }
                     });
                 }
                 Kind::Err => {
-                    warn!(container = %container, "proxy listener error: {}", frame_text(&frame));
+                    warn!(container = %container, "model egress listener error: {}", frame_text(&frame));
                     break;
                 }
                 _ => {}
@@ -138,7 +142,7 @@ async fn accept(
     container: String,
     listener: u32,
     token: String,
-    config: Arc<ProxyConfig>,
+    config: Arc<ModelEgressConfig>,
     upstream: Upstream,
     session: Arc<str>,
 ) -> Result<()> {
@@ -152,13 +156,15 @@ async fn accept(
         .context("claiming the accepted connection")?;
 
     let (proxy_side, http_side) = tokio::io::duplex(64 * 1024);
-    let pump = tokio::spawn(pump(stream, proxy_side));
+    let pump = tokio::spawn(crate::tunnel::pump(stream, proxy_side));
 
     let service = service_fn(move |request| {
         let config = config.clone();
         let upstream = upstream.clone();
         let session = session.clone();
-        async move { Ok::<_, Infallible>(proxy_request(request, config, upstream, session).await) }
+        async move {
+            Ok::<_, Infallible>(forward_model_request(request, config, upstream, session).await)
+        }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -169,67 +175,24 @@ async fn accept(
     Ok(())
 }
 
-pub(crate) async fn pump(mut stream: swing_channel::Stream, io: DuplexStream) {
-    let (mut read, mut write) = tokio::io::split(io);
-    let mut buf = vec![0u8; 32 * 1024];
-    loop {
-        tokio::select! {
-            result = read.read(&mut buf) => {
-                match result {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stream
-                            .send(Kind::Data, &StreamData::Raw(buf[..n].to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            frame = stream.recv() => {
-                match frame {
-                    Some(frame) if frame.kind == Kind::Data => {
-                        if let Ok(StreamData::Raw(data)) = frame.decode::<StreamData>() {
-                            if write.write_all(&data).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(frame) if frame.kind == Kind::Err => {
-                        warn!("proxy stream error: {}", frame_text(&frame));
-                        break;
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-        }
-    }
-    let _ = stream.reset().await;
-    let _ = write.shutdown().await;
-}
-
-async fn proxy_request(
+async fn forward_model_request(
     request: HttpRequest<Incoming>,
-    config: Arc<ProxyConfig>,
+    config: Arc<ModelEgressConfig>,
     upstream: Upstream,
     session: Arc<str>,
 ) -> HttpResponse<Body> {
-    match proxy_request_inner(request, config, upstream, session).await {
+    match forward_model_request_inner(request, config, upstream, session).await {
         Ok(response) => response,
         Err(e) => {
-            warn!("proxy request failed: {e:#}");
+            warn!("model egress request failed: {e:#}");
             error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
     }
 }
 
-async fn proxy_request_inner(
+async fn forward_model_request_inner(
     request: HttpRequest<Incoming>,
-    config: Arc<ProxyConfig>,
+    config: Arc<ModelEgressConfig>,
     upstream: Upstream,
     session: Arc<str>,
 ) -> Result<HttpResponse<Body>> {
@@ -312,11 +275,4 @@ fn error_response(status: StatusCode, message: &str) -> HttpResponse<Body> {
         .header("content-type", "application/json")
         .body(Body::from(body))
         .unwrap()
-}
-
-fn frame_text(frame: &swing_core::Frame) -> String {
-    frame
-        .decode::<swing_core::ErrorBody>()
-        .map(|e| format!("{}: {}", e.code, e.message))
-        .unwrap_or_else(|_| format!("{:?}", frame.kind))
 }

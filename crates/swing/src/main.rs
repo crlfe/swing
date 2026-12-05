@@ -1,7 +1,9 @@
+mod egress;
+mod ingress;
 mod nodes;
-mod proxy;
 mod server;
 mod supervisor_client;
+mod tunnel;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -133,7 +135,7 @@ async fn main() -> Result<()> {
         version: server::version(),
         nodes: Default::default(),
         containers: Default::default(),
-        model_proxies: Default::default(),
+        egress: Default::default(),
         ingress: Default::default(),
         port: addr.port(),
         guest_bin_dir,

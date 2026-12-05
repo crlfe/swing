@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::ProxyConfig;
+use super::ModelEgressConfig;
 
 const PORT: u16 = 18080;
 const UPSTREAM: &str = "https://opencode.ai/inference/go/openai/v1";
@@ -13,8 +13,8 @@ const USER_AGENT: &str = concat!(
     " (+https://github.com/crlfe/swing)"
 );
 
-pub fn config(api_key: Option<String>) -> ProxyConfig {
-    ProxyConfig {
+pub fn model_config(api_key: Option<String>) -> ModelEgressConfig {
+    ModelEgressConfig {
         port: PORT,
         upstream: Arc::from(UPSTREAM),
         model: Arc::from(MODEL),

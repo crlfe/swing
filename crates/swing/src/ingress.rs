@@ -133,7 +133,7 @@ async fn forward_inner(
     }
 
     let (proxy_side, http_side) = tokio::io::duplex(64 * 1024);
-    let pump = tokio::spawn(crate::proxy::pump(stream, proxy_side));
+    let pump = tokio::spawn(crate::tunnel::pump(stream, proxy_side));
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(http_side))
         .await
         .map_err(|e| anyhow::anyhow!("app HTTP handshake failed: {e}"))?;

@@ -45,7 +45,7 @@ pub struct AppState {
     pub version: &'static str,
     pub nodes: Arc<Mutex<Vec<Node>>>,
     pub containers: Arc<Mutex<HashMap<String, String>>>,
-    pub model_proxies: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub egress: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub ingress: Arc<Mutex<HashMap<String, IngressRoute>>>,
     pub port: u16,
     pub guest_bin_dir: Option<PathBuf>,
@@ -515,9 +515,9 @@ async fn serve_ingress(state: AppState, route: IngressRoute, req: HttpRequest) -
         Ok(client) => client,
         Err(e) => return e.into_response(),
     };
-    crate::proxy::ingress::forward(
+    crate::ingress::forward(
         client,
-        crate::proxy::ingress::Target {
+        crate::ingress::Target {
             container: route.container.clone(),
             port: route.port,
             host: route.host.clone(),
@@ -873,24 +873,24 @@ async fn start_agent(
     if node_kind(&state, &node).await? != NodeKind::Virtual {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "the agent proxy is only available in VM containers",
+            "the model egress proxy is only available in virtual-node containers",
         ));
     }
 
-    let mut proxies = state.model_proxies.lock().await;
-    if let Some(handle) = proxies.get(&id) {
+    let mut egress = state.egress.lock().await;
+    if let Some(handle) = egress.get(&id) {
         if !handle.is_finished() {
             return Ok(Json(json!({ "ok": true })));
         }
-        proxies.remove(&id);
+        egress.remove(&id);
     }
 
     let client = node_client(&state, &node).await?;
-    let config = crate::proxy::model::config(std::env::var("OPENCODE_API_KEY").ok());
-    let handle = crate::proxy::start(client, id.clone(), config)
+    let config = crate::egress::model::model_config(std::env::var("OPENCODE_API_KEY").ok());
+    let handle = crate::egress::start_model(client, id.clone(), config)
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    proxies.insert(id, handle);
+    egress.insert(id, handle);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -910,7 +910,7 @@ async fn destroy_container(
 
 async fn forget_container(state: &AppState, id: &str) {
     state.containers.lock().await.remove(id);
-    if let Some(handle) = state.model_proxies.lock().await.remove(id) {
+    if let Some(handle) = state.egress.lock().await.remove(id) {
         handle.abort();
     }
     state
