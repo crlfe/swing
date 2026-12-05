@@ -46,13 +46,13 @@ pub struct AppState {
     pub nodes: Arc<Mutex<Vec<Node>>>,
     pub containers: Arc<Mutex<HashMap<String, String>>>,
     pub model_proxies: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
-    pub shares: Arc<Mutex<HashMap<String, AppShare>>>,
+    pub ingress: Arc<Mutex<HashMap<String, IngressRoute>>>,
     pub port: u16,
     pub guest_bin_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
-pub struct AppShare {
+pub struct IngressRoute {
     pub host: String,
     pub container: String,
     /// TCP port inside the container.
@@ -67,8 +67,8 @@ pub struct AuthToken {
     pub created: Instant,
 }
 
-pub(crate) const APP_COOKIE: &str = "swing_app_session";
-const APP_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+pub(crate) const INGRESS_COOKIE: &str = "swing_ingress_session";
+const INGRESS_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub struct ApiError {
     status: StatusCode,
@@ -197,9 +197,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/containers/{id}", delete(destroy_container))
         .route("/api/containers/{id}/agent", post(start_agent))
-        .route("/api/containers/{id}/shares", post(create_share))
-        .route("/api/shares", get(list_shares))
-        .route("/api/shares/{host}", delete(delete_share))
+        .route("/api/containers/{id}/ingress", post(create_ingress))
+        .route("/api/ingress", get(list_ingress))
+        .route("/api/ingress/{host}", delete(delete_ingress))
         .route("/api/containers/{id}/exec", post(exec))
         .route("/api/containers/{id}/exec/ws", get(exec_ws))
         .route("/api/containers/{id}/fs", get(fs_list).delete(fs_remove))
@@ -417,7 +417,7 @@ async fn security_headers(req: HttpRequest, next: Next) -> Response {
         );
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
-    // Shared apps own their content and framing rules; only apply neutral
+    // Ingress routes own their content and framing rules; only apply neutral
     // transport hardening here.
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -447,14 +447,14 @@ async fn host_dispatch(State(state): State<AppState>, req: HttpRequest, next: Ne
     let Some(host) = request_host(req.headers()) else {
         return (StatusCode::MISDIRECTED_REQUEST, "missing Host header\n").into_response();
     };
-    let share = state.shares.lock().await.get(&host).cloned();
-    match share {
-        Some(share) => app_proxy(state, share, req).await,
+    let route = state.ingress.lock().await.get(&host).cloned();
+    match route {
+        Some(route) => serve_ingress(state, route, req).await,
         None => (StatusCode::MISDIRECTED_REQUEST, "unknown Host header\n").into_response(),
     }
 }
 
-async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Response {
+async fn serve_ingress(state: AppState, route: IngressRoute, req: HttpRequest) -> Response {
     if let Some(site) = req.headers().get("sec-fetch-site") {
         match site.to_str() {
             Ok(site) if !site.eq_ignore_ascii_case("cross-site") => {}
@@ -467,7 +467,7 @@ async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Respon
         let Ok(origin) = origin.to_str() else {
             return text_response(StatusCode::FORBIDDEN, "invalid Origin header");
         };
-        let expected = format!("http://{}:{}", share.host, state.port);
+        let expected = format!("http://{}:{}", route.host, state.port);
         if origin != expected {
             return text_response(
                 StatusCode::FORBIDDEN,
@@ -477,24 +477,24 @@ async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Respon
     }
 
     let query = req.uri().query().unwrap_or_default();
-    let is_auth = req.uri().path() == "/_swing/auth";
+    let is_auth = req.uri().path() == "/_swing/ingress/auth";
     if is_auth {
         let Some(token) = token_from_query(Some(query)) else {
-            return text_response(StatusCode::UNAUTHORIZED, "missing share token");
+            return text_response(StatusCode::UNAUTHORIZED, "missing ingress token");
         };
-        let mut guard = share.token.lock().await;
+        let mut guard = route.token.lock().await;
         let valid = guard.as_ref().is_some_and(|stored| {
-            stored.created.elapsed() <= APP_TOKEN_TTL
+            stored.created.elapsed() <= INGRESS_TOKEN_TTL
                 && constant_time_eq(token.as_bytes(), stored.value.as_bytes())
         });
         if !valid {
-            return text_response(StatusCode::UNAUTHORIZED, "invalid or expired share token");
+            return text_response(StatusCode::UNAUTHORIZED, "invalid or expired ingress token");
         }
         *guard = None;
         drop(guard);
         let cookie = format!(
-            "{APP_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
-            share.session
+            "{INGRESS_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+            route.session
         );
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
@@ -505,25 +505,22 @@ async fn app_proxy(state: AppState, share: AppShare, req: HttpRequest) -> Respon
             .unwrap();
     }
 
-    let authorized = cookie_value(req.headers(), APP_COOKIE)
-        .is_some_and(|value| constant_time_eq(value.as_bytes(), share.session.as_bytes()));
+    let authorized = cookie_value(req.headers(), INGRESS_COOKIE)
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), route.session.as_bytes()));
     if !authorized {
-        return text_response(
-            StatusCode::UNAUTHORIZED,
-            "shared app authentication required",
-        );
+        return text_response(StatusCode::UNAUTHORIZED, "ingress authentication required");
     }
 
-    let client = match container_client(&state, &share.container).await {
+    let client = match container_client(&state, &route.container).await {
         Ok(client) => client,
         Err(e) => return e.into_response(),
     };
-    crate::proxy::app::forward(
+    crate::proxy::ingress::forward(
         client,
-        crate::proxy::app::Target {
-            container: share.container.clone(),
-            port: share.port,
-            host: share.host.clone(),
+        crate::proxy::ingress::Target {
+            container: route.container.clone(),
+            port: route.port,
+            host: route.host.clone(),
             public_port: state.port,
         },
         req,
@@ -560,10 +557,10 @@ fn text_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-async fn create_share(
+async fn create_ingress(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<ShareRequest>,
+    Json(body): Json<IngressRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if body.port == 0 {
         return Err(ApiError::new(
@@ -577,12 +574,12 @@ async fn create_share(
     let host = loop {
         let label = uuid::Uuid::new_v4().simple().to_string();
         let candidate = format!("app-{}.swing.localhost", &label[..12]);
-        if !state.shares.lock().await.contains_key(&candidate) {
+        if !state.ingress.lock().await.contains_key(&candidate) {
             break candidate;
         }
     };
     let token = server_token();
-    let share = AppShare {
+    let route = IngressRoute {
         host: host.clone(),
         container: id,
         port: body.port,
@@ -592,47 +589,54 @@ async fn create_share(
             created: Instant::now(),
         }))),
     };
-    state.shares.lock().await.insert(host.clone(), share);
+    state.ingress.lock().await.insert(host.clone(), route);
     Ok(Json(json!({
         "host": host,
         "port": body.port,
         "url": format!(
-            "http://{host}:{}/_swing/auth?token={token}",
+            "http://{host}:{}/_swing/ingress/auth?token={token}",
             state.port
         ),
     })))
 }
 
-async fn list_shares(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
-    let shares = state.shares.lock().await;
+async fn list_ingress(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
+    let ingress = state.ingress.lock().await;
     Json(
-        shares
+        ingress
             .values()
-            .map(|share| {
+            .map(|route| {
                 json!({
-                    "host": share.host,
-                    "container": share.container,
-                    "port": share.port,
-                    "url": format!("http://{}:{}/", share.host, state.port),
+                    "host": route.host,
+                    "container": route.container,
+                    "port": route.port,
+                    "url": format!("http://{}:{}/", route.host, state.port),
                 })
             })
             .collect(),
     )
 }
 
-async fn delete_share(
+async fn delete_ingress(
     State(state): State<AppState>,
     UrlPath(host): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let removed = state.shares.lock().await.remove(&host.to_ascii_lowercase());
+    let removed = state
+        .ingress
+        .lock()
+        .await
+        .remove(&host.to_ascii_lowercase());
     match removed {
         Some(_) => Ok(StatusCode::NO_CONTENT),
-        None => Err(ApiError::new(StatusCode::NOT_FOUND, "no such share")),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such ingress route",
+        )),
     }
 }
 
 #[derive(Deserialize)]
-struct ShareRequest {
+struct IngressRequest {
     port: u16,
 }
 
@@ -910,10 +914,10 @@ async fn forget_container(state: &AppState, id: &str) {
         handle.abort();
     }
     state
-        .shares
+        .ingress
         .lock()
         .await
-        .retain(|_, share| share.container != id);
+        .retain(|_, route| route.container != id);
 }
 
 fn fs_error(e: RequestError) -> ApiError {
@@ -1601,16 +1605,19 @@ mod tests {
     #[test]
     fn strips_only_the_reserved_cookie() {
         assert_eq!(
-            strip_cookie("a=1; swing_app_session=secret; b=2", APP_COOKIE),
+            strip_cookie("a=1; swing_ingress_session=secret; b=2", INGRESS_COOKIE),
             "a=1; b=2"
         );
-        assert_eq!(strip_cookie("swing_app_session=secret", APP_COOKIE), "");
+        assert_eq!(
+            strip_cookie("swing_ingress_session=secret", INGRESS_COOKIE),
+            ""
+        );
     }
 
     #[test]
     fn reads_named_cookie_values() {
-        let headers = headers(&[("cookie", "a=1; swing_app_session=secret; b=2")]);
-        assert_eq!(cookie_value(&headers, APP_COOKIE), Some("secret"));
+        let headers = headers(&[("cookie", "a=1; swing_ingress_session=secret; b=2")]);
+        assert_eq!(cookie_value(&headers, INGRESS_COOKIE), Some("secret"));
         assert_eq!(cookie_value(&headers, "missing"), None);
     }
 }

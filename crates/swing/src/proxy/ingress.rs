@@ -10,7 +10,7 @@ use swing_channel::Client;
 use swing_core::{Kind, Request, Response};
 use tracing::warn;
 
-use crate::server::{strip_cookie, APP_COOKIE};
+use crate::server::{strip_cookie, INGRESS_COOKIE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,10 +32,10 @@ pub async fn forward(
     match forward_inner(client, target, request).await {
         Ok(response) => response,
         Err(e) => {
-            warn!("shared app proxy failed: {e:#}");
+            warn!("ingress proxy failed: {e:#}");
             error_response(
                 StatusCode::BAD_GATEWAY,
-                &format!("shared app upstream failed: {e:#}"),
+                &format!("ingress upstream failed: {e:#}"),
             )
         }
     }
@@ -92,7 +92,7 @@ async fn forward_inner(
         }
         if name == header::COOKIE {
             if let Ok(value) = value.to_str() {
-                let stripped = strip_cookie(value, APP_COOKIE);
+                let stripped = strip_cookie(value, INGRESS_COOKIE);
                 if !stripped.is_empty() {
                     outbound = outbound.header(header::COOKIE, stripped);
                 }
@@ -306,7 +306,7 @@ fn sanitize_set_cookie(value: &str) -> Option<String> {
     let mut parts = value.split(';');
     let first = parts.next()?.trim();
     let name = first.split('=').next()?.trim();
-    if name.eq_ignore_ascii_case(APP_COOKIE) {
+    if name.eq_ignore_ascii_case(INGRESS_COOKIE) {
         return None;
     }
     let mut out = vec![first.to_string()];
@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn strips_reserved_and_domain_cookies() {
         assert_eq!(
-            sanitize_set_cookie("swing_app_session=secret; Path=/").as_deref(),
+            sanitize_set_cookie("swing_ingress_session=secret; Path=/").as_deref(),
             None
         );
         assert_eq!(

@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-pub mod app;
+pub mod ingress;
 pub mod model;
 
 const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;

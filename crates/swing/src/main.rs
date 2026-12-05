@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
         nodes: Default::default(),
         containers: Default::default(),
         model_proxies: Default::default(),
-        shares: Default::default(),
+        ingress: Default::default(),
         port: addr.port(),
         guest_bin_dir,
     };

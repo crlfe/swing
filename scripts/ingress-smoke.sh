@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared-app checks in the host tier: token exchange, Host/Origin rejection,
+# Ingress checks in the host tier: token exchange, Host/Origin rejection,
 # reserved-cookie stripping, SSE streaming, and WebSocket tunneling.
 set -euo pipefail
 
@@ -32,7 +32,7 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 command -v python3 >/dev/null || {
-  echo "error: python3 is required for the shared-app smoke test" >&2
+  echo "error: python3 is required for the ingress smoke test" >&2
   exit 1
 }
 
@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/cookie":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
-            self.send_header("Set-Cookie", "swing_app_session=evil; Path=/")
+            self.send_header("Set-Cookie", "swing_ingress_session=evil; Path=/")
             self.send_header("Set-Cookie", "appcookie=ok; Domain=.swing.localhost; Path=/")
             self.send_header("Content-Length", "8")
             self.end_headers()
@@ -170,7 +170,7 @@ fail() {
 api() { curl -fsS -H "$AUTH" "$@"; }
 post() { curl -fsS -H "$AUTH" -H "$JSON" -d "$2" "$BASE$1"; }
 status() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
-share() { post "/api/containers/$CID/shares" "{\"port\":$1}"; }
+ingress() { post "/api/containers/$CID/ingress" "{\"port\":$1}"; }
 id_of() { printf '%s' "$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
 field() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
 exchange() {
@@ -180,7 +180,7 @@ exchange() {
   sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' "$HDRS" | head -1
 }
 
-echo "swing shared-app smoke test"
+echo "swing ingress smoke test"
 
 SWING_DATA_DIR="$DATA" SWING_RUNTIME_DIR="$RUNTIME" \
   "$BIN" --port 0 >"$OUT" 2>"$ERR" &
@@ -198,7 +198,7 @@ JSON='content-type: application/json'
 PORT="${BASE##*:}"
 
 say "create a host container"
-CID="$(id_of "$(post /api/nodes/host/containers '{"name":"share-smoke"}')")"
+CID="$(id_of "$(post /api/nodes/host/containers '{"name":"ingress-smoke"}')")"
 [[ -n "$CID" ]] || fail "container was not created"
 
 say "install the test servers"
@@ -211,14 +211,14 @@ curl -fsS -H "$AUTH" -H "$JSON" -d \
   "$BASE/api/containers/$CID/exec" >/dev/null
 sleep 1
 
-say "register shares"
-SSE_SHARE="$(share 18082)"
-SSE_HOST="$(field "$SSE_SHARE" host)"
-SSE_URL="$(field "$SSE_SHARE" url)"
-WS_SHARE="$(share 18083)"
-WS_HOST="$(field "$WS_SHARE" host)"
-WS_URL="$(field "$WS_SHARE" url)"
-[[ -n "$SSE_HOST" && -n "$WS_HOST" ]] || fail "shares were not created"
+say "register ingress routes"
+SSE_INGRESS="$(ingress 18082)"
+SSE_HOST="$(field "$SSE_INGRESS" host)"
+SSE_URL="$(field "$SSE_INGRESS" url)"
+WS_INGRESS="$(ingress 18083)"
+WS_HOST="$(field "$WS_INGRESS" host)"
+WS_URL="$(field "$WS_INGRESS" url)"
+[[ -n "$SSE_HOST" && -n "$WS_HOST" ]] || fail "ingress routes were not created"
 
 say "reject unauthenticated, unknown-host, and cross-origin requests"
 CODE="$(status -H "Host: $SSE_HOST:$PORT" "http://127.0.0.1:$PORT/")"
@@ -249,14 +249,14 @@ say "strip the reserved cookie before forwarding"
 BODY="$(curl -fsS -H "Host: $SSE_HOST:$PORT" \
   -H "Cookie: $SSE_COOKIE; app=1" "http://127.0.0.1:$PORT/headers")"
 printf '%s' "$BODY" | grep -q 'app=1' || fail "app cookie was not forwarded"
-printf '%s' "$BODY" | grep -q 'swing_app_session' &&
+printf '%s' "$BODY" | grep -q 'swing_ingress_session' &&
   fail "reserved cookie was forwarded to the app"
 
 say "sanitize app Set-Cookie headers"
 : >"$HDRS"
 curl -sS -D "$HDRS" -o /dev/null -H "Host: $SSE_HOST:$PORT" \
   -H "Cookie: $SSE_COOKIE" "http://127.0.0.1:$PORT/cookie"
-grep -qi 'set-cookie: swing_app_session' "$HDRS" &&
+grep -qi 'set-cookie: swing_ingress_session' "$HDRS" &&
   fail "app set the reserved cookie"
 grep -qi 'domain=' "$HDRS" && fail "app set a Domain cookie"
 grep -qi 'set-cookie: appcookie=ok' "$HDRS" ||
@@ -275,9 +275,9 @@ python3 "$WS_CLIENT" "$PORT" "$WS_HOST" "$WS_COOKIE" >"$WS_OUT" 2>&1 ||
   { cat "$WS_OUT" >&2; fail "WebSocket tunnel failed"; }
 grep -q 'echo ok' "$WS_OUT" || fail "WebSocket echo failed"
 
-say "destroy the container and drop its shares"
+say "destroy the container and drop its ingress routes"
 api -X DELETE "$BASE/api/containers/$CID" >/dev/null
-SHARES="$(api "$BASE/api/shares")"
-[[ "$SHARES" == "[]" ]] || fail "shares were not cleaned up: $SHARES"
+INGRESS_ROUTES="$(api "$BASE/api/ingress")"
+[[ "$INGRESS_ROUTES" == "[]" ]] || fail "ingress routes were not cleaned up: $INGRESS_ROUTES"
 
 echo "PASS"
