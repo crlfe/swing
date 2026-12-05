@@ -759,9 +759,16 @@ async fn delete_place(
         places.remove(idx)
     };
 
-    {
-        let mut containers = state.containers.lock().await;
-        containers.retain(|_, place| *place != id);
+    let container_ids: Vec<String> = {
+        let containers = state.containers.lock().await;
+        containers
+            .iter()
+            .filter(|(_, place)| **place == id)
+            .map(|(container, _)| container.clone())
+            .collect()
+    };
+    for container in container_ids {
+        forget_container(&state, &container).await;
     }
 
     if let Some(mut vm) = place.vm {
@@ -884,8 +891,13 @@ async fn destroy_container(
             container: id.clone(),
         })
         .await?;
-    state.containers.lock().await.remove(&id);
-    if let Some(handle) = state.model_proxies.lock().await.remove(&id) {
+    forget_container(&state, &id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn forget_container(state: &AppState, id: &str) {
+    state.containers.lock().await.remove(id);
+    if let Some(handle) = state.model_proxies.lock().await.remove(id) {
         handle.abort();
     }
     state
@@ -893,7 +905,6 @@ async fn destroy_container(
         .lock()
         .await
         .retain(|_, share| share.container != id);
-    Ok(StatusCode::NO_CONTENT)
 }
 
 fn fs_error(e: RequestError) -> ApiError {
