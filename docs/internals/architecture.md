@@ -1,7 +1,8 @@
-# Swing — Design
+# Swing — Architecture
 
-Status: draft for prototype 1
-Date: 2026-12-02
+Status: current. Prototype 1 is complete; the agent harness, model egress
+proxy, ingress routes, and interactive PTY extend it in Prototype 2.
+Date: 2026-12-05
 
 ## 1. Purpose
 
@@ -32,6 +33,10 @@ or network access and for bootstrapping.
 - macOS/Windows hosts.
 - GPU passthrough.
 - SSH/remote nodes.
+
+The P1 non-goals describe the original milestone scope. The current build adds
+the agent harness and model egress proxy (§5.3), ingress routes (§8.2.1), and
+interactive PTY sessions. The remaining non-goals still apply.
 
 ## 3. Terminology
 
@@ -77,11 +82,11 @@ Rules:
   It uses a private hardlink session store and local Nix with the userns
   sandbox enabled; the container is still the only boundary, its session
   database is writable, and promotion is explicit.
-- Physical-node containers intentionally retain broad hardware access so local
-  inference can use the host CPU, memory, and selected devices. They can read
-  host-global `/proc` data and the host `/etc`, and may access `/dev/kvm`.
-  Fingerprinting is accepted on physical nodes. Sanitization is workload-dependent
-  and tracked in [TODO.md](TODO.md).
+- Physical-node containers intentionally retain access to the host CPU and
+  memory, the host `/etc` and toolchain paths read-only, unrestricted networking
+  when requested, and selected devices such as `/dev/kvm`. `/proc` is a private
+  procfs, not the host's. Fingerprinting is accepted on physical nodes.
+  Sanitization is workload-dependent and tracked in [TODO.md](../../TODO.md).
 - Any adversarial agent or untrusted project runs `virtual`. The supervisor
   enforces this from the node kind; the UI displays the node kind of every session.
 - In a virtual node the guest `nix-daemon` owns the store, database, and log and
@@ -114,7 +119,7 @@ Executors never dial out.
 
 - `swing` — CLI and HTTP server. Owns the event log, VM lifecycle, and the
   authoritative store. Takes a single-instance lock at
-  `$XDG_RUNTIME_DIR/swing/lock`.
+  `$XDG_RUNTIME_DIR/swing/swing.lock`.
 - `swing-supervisor` — one per node. Started by `swing` as a child on the host,
   or as a systemd unit in the VM. Accepts container lifecycle commands, spawns
   `swing-executor` inside bwrap, and muxes stream IDs.
@@ -163,7 +168,7 @@ anything; that is not EOF. The serial reader therefore keeps a partial-frame
 buffer and treats zero reads as "wait and retry", rather than closing and
 reopening the channel (which would drop buffered requests).
 
-### 5.3 Wire protocol (SWP-1)
+### 5.3 Wire protocol (SWP, version 6)
 
 Frame:
 
@@ -180,7 +185,7 @@ Frame:
 
 Connection lifecycle:
 
-1. `Hello { version, capabilities }` / `HelloAck`.
+1. `Hello { version, role }` / `HelloAck`.
 2. Version mismatch is fatal; no negotiation in P1.
 3. Multiplexed streams follow.
 
@@ -215,10 +220,9 @@ Stream types:
 Flow control is in-process backpressure: bounded per-stream queues block the
 producer instead of dropping frames. `CREDIT_WINDOW`/`WindowUpdate` are reserved
 for a future transport that needs wire-level credit but are not used today.
-`Reset` is reserved for stream cancellation; the current executor accepts it but
-cancellation becomes observable with the PTY/session work. Exec timeouts are
-executor-enforced: when `timeout_ms` expires, the executor kills the command it
-started.
+`Reset` cancels the targeted exec or PTY stream, and the executor kills the
+command it started. Exec timeouts are also executor-enforced: when `timeout_ms`
+expires, the executor kills the command it started.
 
 ### 5.4 Supervisor
 
@@ -252,7 +256,9 @@ bwrap --unshare-all --die-with-parent --new-session \
   with `--share-net`; ordinary containers never do.
 - Host toolchain directories are bound read-only when they exist. This is the
   P1 rootfs. Replacing it with a minimal Nix-built closure is a hardening step,
-  not a semantic change: the workspace remains the only writable path.
+  not a semantic change: the workspace remains the only persistent project
+  path. `/tmp` and `/run/swing` are transient and writable, and physical-node
+  containers also get a writable per-container Nix session at `/nix`.
 - In a NixOS guest, `/run/current-system/sw` and the guest's `/nix/store` are
   bound read-only so the container can use system tools without a NIC.
 - The runtime directory is bound at `/run/swing`; the executor is placed there
@@ -280,8 +286,9 @@ $XDG_DATA_HOME/swing/
 └── log/
 ```
 
-Base `/nix` is bind-mounted at `/nix` inside every container. Paths therefore
-keep their baked-in `/nix/store/...` prefixes; no rewriting.
+Physical-node containers bind their session tree at `/nix`; virtual-node
+containers bind the guest `/nix/store` read-only and the daemon socket. Store
+paths therefore keep their baked-in `/nix/store/...` prefixes; no rewriting.
 
 ### 6.2 Layers
 
@@ -433,15 +440,22 @@ http://swing.localhost:<port>/?token=<base64url>
 
 ### 8.2 Endpoints
 
+There is no separate session endpoint: any request carrying `?token=<token>`
+exchanges it for the session cookie. The router lives in
+`crates/swing/src/server.rs`; this table lists the current endpoints.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/session` | Exchange token for cookie |
+| `GET` | `/api/health` | Server health |
 | `GET` | `/api/nodes` | List nodes and status |
 | `POST` | `/api/nodes` | Create a virtual node |
 | `DELETE` | `/api/nodes/:id` | Destroy a node and its containers |
 | `GET` | `/api/nodes/:id/containers` | List containers |
 | `POST` | `/api/nodes/:id/containers` | Create a container from a spec |
 | `DELETE` | `/api/containers/:id` | Destroy a container |
+| `POST` | `/api/containers/:id/agent` | Start the model egress proxy (virtual nodes only) |
+| `POST` | `/api/containers/:id/exec` | Run a command |
+| `GET` | `/api/containers/:id/exec/ws` | Interactive exec/PTY WebSocket |
 | `GET` | `/api/containers/:id/fs?path=` | List a directory |
 | `GET` | `/api/containers/:id/fs/content?path=` | Read a file |
 | `PUT` | `/api/containers/:id/fs/content?path=` | Write a file |
@@ -451,7 +465,9 @@ http://swing.localhost:<port>/?token=<base64url>
 | `GET` | `/api/events` | SSE stream of events |
 | `GET` | `/api/audit` | Full in-memory event log |
 | `POST` | `/api/bootstrap` | Bootstrap the store |
+| `GET` | `/api/store` | Store status |
 | `POST` | `/api/disk-images` | Build the disk image |
+| `GET` | `/api/disk-images/current` | Current disk image |
 | `POST` | `/api/containers/:id/promote` | Promote paths from a container |
 | `POST` | `/api/containers/:id/ingress` | Register an in-container HTTP port |
 | `GET` | `/api/ingress` | List ingress routes |
@@ -463,7 +479,7 @@ and store paths. Treat them as sensitive container data.
 
 ### 8.2.1 Ingress routes
 
-An in-container HTTP server can be exposed at a random
+An in-container HTTP server can be exposed at a generated
 `app-<label>.swing.localhost:<port>` host. The host dispatcher checks `Host`
 before control-plane auth: `swing.localhost` and the loopback aliases use the
 control router, registered ingress hosts use the ingress proxy, and everything else
@@ -592,14 +608,12 @@ self-hosted runner or a nightly job.
 ## 13. Development environment
 
 - Linux with user namespaces enabled and a working `bubblewrap` (≥ 0.8).
-- Kernel ≥ 5.11 for unprivileged overlayfs; 6.1+ recommended.
-- `fuse-overlayfs` as a fallback where overlayfs in a user namespace is
-  unavailable.
+- A kernel that supports unprivileged user namespaces; 6.1+ recommended.
 - `/dev/kvm` for the QEMU test group only.
 - Recent Rust toolchain; Node + pnpm for the web app.
 - Some distributions restrict unprivileged user namespaces (AppArmor on
-  Ubuntu 24.04+). `swing` detects this at startup and prints remediation rather
-  than running with a degraded sandbox.
+  Ubuntu 24.04+). Swing fails the container operation rather than silently
+  running with a weaker sandbox.
 
 The README mirrors this section and adds the exact install commands.
 
@@ -618,4 +632,4 @@ The README mirrors this section and adds the exact install commands.
 ## 15. Roadmap
 
 Prototype 2, v1, post-v1, and pending code cleanups are tracked in
-[TODO.md](TODO.md).
+[TODO.md](../../TODO.md).

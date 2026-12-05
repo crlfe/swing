@@ -1,7 +1,7 @@
 # Swing TODO
 
 Next work, pending cleanups, and longer-term direction. Design details live in
-[DESIGN.md](DESIGN.md); completed milestones live in DESIGN.md §11.
+[docs/internals/architecture.md](docs/internals/architecture.md); completed milestones live in architecture §11.
 
 ## Alpha readiness
 
@@ -100,7 +100,7 @@ Deferred from the codebase review; none block P2.0.
 - [ ] Decide whether `Event::StoreWrite` and `Event::ContainerExited` are still
       planned; emit them or delete them.
 - [ ] Decide whether wire-level credit flow control is needed. If not, remove
-      `CREDIT_WINDOW` and `Kind::WindowUpdate` and the DESIGN.md reservation.
+      `CREDIT_WINDOW` and `Kind::WindowUpdate` and the architecture reservation.
 - [x] Pin the nixpkgs revision used by disk image builds and cache the source in the
       base store so repeat builds work offline.
 - [ ] Consider removing the supervisor's `--socket` debug mode once the
@@ -115,7 +115,7 @@ that access should expose less of the host.
 - [ ] Design the level of host-container sanitization. Keep the CPU, memory,
       and device access needed for local inference (including `/dev/kvm` where
       appropriate), while narrowing `/proc`, `/etc`, device, and network views
-      for containers that do not need them. See DESIGN.md §4.
+      for containers that do not need them. See [docs/internals/architecture.md](docs/internals/architecture.md) §4.
 
 ## v1
 

@@ -1,11 +1,15 @@
 # Swing
 
 Portable, hermetic development environments: QEMU microVMs with disposable
-bwrap containers inside, for building and testing untrusted projects (and
-someday untrusted LLM agents).
+bwrap containers inside, for building and testing untrusted projects and
+untrusted LLM agents.
 
-The design lives in [DESIGN.md](DESIGN.md). This README is the practical
-companion: how to build, run, and test the current prototype.
+The architecture lives in [docs/internals/architecture.md](docs/internals/architecture.md).
+This README is the practical companion: how to build, run, and test the current
+prototype.
+
+Documentation: [guide](docs/guide/README.md) · [design](docs/design/README.md) ·
+[internals](docs/internals/README.md) · [index](docs/README.md).
 
 ## Status
 
@@ -32,7 +36,7 @@ mount denial, and audit logging.
 ## Requirements
 
 - Linux with user namespaces enabled and a working `bubblewrap` (>= 0.8).
-- Kernel >= 5.11 for unprivileged overlayfs; 6.1+ recommended.
+- A kernel with unprivileged user namespace support; 6.1+ recommended.
 - `/dev/kvm` for the QEMU-backed virtual node and its tests.
 - Rust (stable) and Node + pnpm for the web app.
 
@@ -198,7 +202,7 @@ scripts/smoke.sh         M0 end-to-end check
 Frames are `[len u32][stream u32][type u16][payload]`, big-endian, maximum
 4 MiB, with `postcard`-encoded payloads. `swing-channel` multiplexes logical
 streams over any byte stream: an inherited fd on the host, virtio-serial in the
-virtual node, and stdio for a future SSH node. See [DESIGN.md](DESIGN.md) §5.3.
+virtual node, and stdio for a future SSH node. See [docs/internals/architecture.md](docs/internals/architecture.md) §5.3.
 
 ## Isolation inside a VM
 
@@ -237,12 +241,12 @@ The `/tmp` directories used by the smoke scripts are only ephemeral test state.
 
 - The physical node uses the host kernel and is not an adversarial boundary.
   Adversarial agents and untrusted projects require a virtual node.
-- Physical-node containers intentionally retain broad hardware access for local
-  inference: they can read host-global `/proc` data (CPU, memory, disks, kernel
-  build identity) and the host `/etc` (including local user names), and may
-  access `/dev/kvm`. This is accepted for semi-trusted host containers;
-  fingerprinting is not a goal there. See the sanitization TODO in
-  [TODO.md](TODO.md).
+- Physical-node containers intentionally retain access to the host CPU and
+  memory for local inference: they can read the host `/etc` (including local
+  user names) and read-only host toolchain paths, and may access `/dev/kvm`.
+  `/proc` is a private procfs, not the host's. This is accepted for
+  semi-trusted host containers; fingerprinting is not a goal there. See the
+  sanitization TODO in [TODO.md](TODO.md).
 - The filesystem API resolves paths beneath the workspace root and rejects
   `..`, absolute paths, and symlink escapes.
 - `/api/audit` and `/api/events` may contain any sensitive data the container
