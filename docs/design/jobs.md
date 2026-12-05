@@ -89,10 +89,13 @@ what to do next?
 - Destroy a container.
 - Destroy a virtual node.
 - Know what data disappears.
+- See how much disk the data directory uses.
+- Reclaim unused images, store paths, workspaces, and VM state.
 - Stop the control plane.
 
 Questions: Is the consequence of destroy explicit? Is the workspace loss
-understood? Are ingress routes cleaned up with their container?
+understood? Are ingress routes cleaned up with their container? Is disk usage
+visible before the disk fills?
 
 ## Current gaps to validate
 

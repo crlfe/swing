@@ -26,6 +26,8 @@ container is not an adversarial security boundary.
   environment.
 - [Concepts](concepts.md) — nodes, containers, workspaces, stores, disk images,
   exposed servers, model access, and the agent.
+- [Disk usage and cleanup](disk-usage.md) — where space goes and how to reset
+  the data directory.
 
 ## Before you start
 

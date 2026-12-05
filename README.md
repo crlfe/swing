@@ -85,7 +85,9 @@ of the server process. The server binds to
 cookie isolated from other local servers on the same port.
 
 Data (workspaces, runtime dirs) defaults to `$XDG_DATA_HOME/swing`; override
-with `--data-dir` or `SWING_DATA_DIR`.
+with `--data-dir` or `SWING_DATA_DIR`. Disk images and the managed Nix store can
+consume several gigabytes quickly; see
+[Disk usage and cleanup](docs/guide/disk-usage.md).
 
 For the first-run workflow — store bootstrap, containers, disk images, the
 agent, and exposed servers — see the [quickstart](docs/guide/quickstart.md).

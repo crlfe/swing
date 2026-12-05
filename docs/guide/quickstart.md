@@ -115,8 +115,12 @@ connections work through the exposed server.
 ## 9. Clean up
 
 Destroy containers and virtual nodes from the UI. Destroying a node stops its
-virtual machine and removes its ephemeral disk; destroying a container stops
-it and frees its workspace and runtime state.
+virtual machine and removes its ephemeral disk; destroying a container stops it
+and removes its runtime state. Physical workspaces, built disk images, and the
+Nix store are not automatically garbage-collected in the current prototype.
+
+See [Disk usage and cleanup](disk-usage.md) for where space goes, how to inspect
+it, and how to reset the data directory.
 
 ## Next
 

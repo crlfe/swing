@@ -98,6 +98,9 @@ Defaults to `$XDG_DATA_HOME/swing`; override with `--data-dir` or
 The runtime directory defaults to `$XDG_RUNTIME_DIR/swing`; override with
 `SWING_RUNTIME_DIR`. It holds the single-instance lock.
 
+For space estimates and the current cleanup workaround, see
+[Disk usage and cleanup](../guide/disk-usage.md).
+
 ## Security invariants
 
 - A virtual node has no NIC. All guest communication crosses virtio-serial.

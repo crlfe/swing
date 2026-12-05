@@ -20,6 +20,13 @@ Next work, pending cleanups, and longer-term direction. Design details live in
 - [ ] Complete a UI review and cleanup before alpha.
       Include live logs/progress for long-running jobs (disk image build, virtual-node boot,
       agent startup, store bootstrap) instead of a single status string.
+- [ ] Add storage lifecycle and garbage collection. The current workaround is
+      documented in `docs/guide/disk-usage.md`: stop Swing and remove the data
+      directory. Automate the safe parts:
+      - collect unused disk images and Nix store paths
+      - remove stale workspaces, runtime dirs, VM overlays, and logs
+      - show disk usage and offer an explicit cleanup action in the UI
+      - distinguish disposable state from project workspaces
 
 Workspaces are per-container. The agent is expected to have write access to its
 own container workspace; it does not get a shared VM or host workspace.
