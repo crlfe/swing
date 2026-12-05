@@ -1,4 +1,4 @@
-mod places;
+mod nodes;
 mod proxy;
 mod server;
 mod supervisor_client;
@@ -11,7 +11,7 @@ use clap::Parser;
 use swing_core::{paths, Event, VERSION};
 use tracing::info;
 
-use places::Place;
+use nodes::Node;
 use server::AppState;
 use supervisor_client::Client;
 
@@ -109,14 +109,14 @@ async fn main() -> Result<()> {
     let client = Client::connect_stream(client_stream)
         .await
         .context("connecting to the host supervisor")?;
-    let host = Place {
+    let host = Node {
         id: "host".into(),
-        tier: swing_core::Tier::Container,
+        kind: swing_core::NodeKind::Physical,
         image: None,
         client,
         vm: None,
     };
-    let guest_bin_dir = places::guest_bin_dir();
+    let guest_bin_dir = nodes::guest_bin_dir();
     if guest_bin_dir.is_none() {
         tracing::warn!("guest binaries not found; VM image builds will fail");
     }
@@ -131,14 +131,14 @@ async fn main() -> Result<()> {
         log: Default::default(),
         data_dir: data_dir.clone(),
         version: server::version(),
-        places: Default::default(),
+        nodes: Default::default(),
         containers: Default::default(),
         model_proxies: Default::default(),
         shares: Default::default(),
         port: addr.port(),
         guest_bin_dir,
     };
-    state.places.lock().await.push(host);
+    state.nodes.lock().await.push(host);
     let url = format!("http://swing.localhost:{}/?token={}", addr.port(), token);
 
     server::emit(

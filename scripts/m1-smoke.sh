@@ -52,7 +52,7 @@ STATUS="$(curl -fsS -H "$AUTH" -X POST "$BASE/api/bootstrap")"
 printf '%s' "$STATUS" | grep -q '"bootstrapped":true' || fail "bootstrap: $STATUS"
 
 say "create a network-enabled builder"
-CID="$(post /api/places/host/containers '{"name":"builder","network":"unrestricted"}' \
+CID="$(post /api/nodes/host/containers '{"name":"builder","network":"unrestricted"}' \
   | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [[ -n "$CID" ]] || fail "no container id"
 
@@ -74,7 +74,7 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -H "$JSON" \
 [[ "$CODE" == "400" ]] || fail "expected 400 for duplicate promote, got $CODE"
 
 say "offline container sees the promoted path"
-CID2="$(post /api/places/host/containers '{"name":"offline"}' \
+CID2="$(post /api/nodes/host/containers '{"name":"offline"}' \
   | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 post "/api/containers/$CID2/exec" "{\"argv\":[\"sh\",\"-c\",\"cat $OUTPATH\"]}" | grep -q '^hi' || fail "offline read"
 

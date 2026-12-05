@@ -1,11 +1,11 @@
-export type Tier = "container" | "vm_container";
+export type NodeKind = "physical" | "virtual";
 export type Network = "none" | "unrestricted";
 export type ContainerStatus = "creating" | "running" | "exited" | "failed";
 
 export interface ContainerInfo {
   id: string;
   name: string;
-  tier: Tier;
+  node_kind: NodeKind;
   status: ContainerStatus;
   network: Network;
   workspace: string;
@@ -21,8 +21,8 @@ export interface DirEntry {
   size: number;
 }
 
-export function tierLabel(tier: Tier): string {
-  return tier === "vm_container" ? "vm+container" : "container";
+export function nodeKindLabel(kind: NodeKind): string {
+  return kind === "virtual" ? "virtual" : "physical";
 }
 
 async function check(res: Response): Promise<Response> {
@@ -41,41 +41,41 @@ async function json<T>(res: Response): Promise<T> {
   return (await (await check(res)).json()) as T;
 }
 
-export interface PlaceInfo {
+export interface NodeInfo {
   id: string;
-  tier: Tier;
+  kind: NodeKind;
   status: string;
   image: string | null;
 }
 
-export async function listPlaces(): Promise<PlaceInfo[]> {
-  const res = await fetch("/api/places");
-  return json<PlaceInfo[]>(res);
+export async function listNodes(): Promise<NodeInfo[]> {
+  const res = await fetch("/api/nodes");
+  return json<NodeInfo[]>(res);
 }
 
-export async function createVm(image: string): Promise<PlaceInfo> {
-  const res = await fetch("/api/places", {
+export async function createVirtualNode(image: string): Promise<NodeInfo> {
+  const res = await fetch("/api/nodes", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ tier: "vm_container", image }),
+    body: JSON.stringify({ kind: "virtual", image }),
   });
-  return json<PlaceInfo>(res);
+  return json<NodeInfo>(res);
 }
 
-export async function deletePlace(id: string): Promise<void> {
-  await check(await fetch(`/api/places/${id}`, { method: "DELETE" }));
+export async function deleteNode(id: string): Promise<void> {
+  await check(await fetch(`/api/nodes/${id}`, { method: "DELETE" }));
 }
 
-export async function listContainers(place: string): Promise<ContainerInfo[]> {
-  const res = await fetch(`/api/places/${place}/containers`);
+export async function listContainers(node: string): Promise<ContainerInfo[]> {
+  const res = await fetch(`/api/nodes/${node}/containers`);
   return json<ContainerInfo[]>(res);
 }
 
 export async function createContainer(
-  place: string,
+  node: string,
   name: string,
 ): Promise<ContainerInfo> {
-  const res = await fetch(`/api/places/${place}/containers`, {
+  const res = await fetch(`/api/nodes/${node}/containers`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ name }),
@@ -83,15 +83,15 @@ export async function createContainer(
   return json<ContainerInfo>(res);
 }
 
-export async function currentImage(): Promise<string | null> {
+export async function currentDiskImage(): Promise<string | null> {
   const body = await json<{ image: string | null }>(
-    await fetch("/api/images/current"),
+    await fetch("/api/disk-images/current"),
   );
   return body.image;
 }
 
-export async function buildImage(): Promise<string> {
-  const res = await fetch("/api/images", { method: "POST" });
+export async function buildDiskImage(): Promise<string> {
+  const res = await fetch("/api/disk-images", { method: "POST" });
   const body = await json<{ image: string }>(res);
   return body.image;
 }

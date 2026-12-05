@@ -6,14 +6,16 @@ use anyhow::{bail, Context, Result};
 use futures::{pin_mut, StreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use swing_core::{ContainerSpec, ExecRequest, Network, Request, Response as CoreResponse, Tier};
+use swing_core::{
+    ContainerSpec, ExecRequest, Network, NodeKind, Request, Response as CoreResponse,
+};
 use tokio::process::{Child, Command};
 
 use crate::supervisor_client::Client;
 
-pub struct Place {
+pub struct Node {
     pub id: String,
-    pub tier: Tier,
+    pub kind: NodeKind,
     pub image: Option<String>,
     pub client: Client,
     pub vm: Option<Vm>,
@@ -25,18 +27,18 @@ pub struct Vm {
 }
 
 #[derive(Serialize, Clone)]
-pub struct PlaceInfo {
+pub struct NodeInfo {
     pub id: String,
-    pub tier: Tier,
+    pub kind: NodeKind,
     pub status: String,
     pub image: Option<String>,
 }
 
-impl Place {
-    pub fn info(&self) -> PlaceInfo {
-        PlaceInfo {
+impl Node {
+    pub fn info(&self) -> NodeInfo {
+        NodeInfo {
             id: self.id.clone(),
-            tier: self.tier,
+            kind: self.kind,
             status: "running".into(),
             image: self.image.clone(),
         }
@@ -59,7 +61,7 @@ fn has_guest_bins(dir: &Path) -> bool {
     dir.join("swing-supervisor").is_file() && dir.join("swing-executor").is_file()
 }
 
-pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
+pub async fn boot_virtual_node(data_dir: &Path, image: &str) -> Result<Node> {
     // The API reports the image as a store path inside the container. Translate
     // it to the host-side base store.
     let translated;
@@ -174,9 +176,9 @@ pub async fn boot_vm(data_dir: &Path, image: &str) -> Result<Place> {
         ),
     };
 
-    Ok(Place {
+    Ok(Node {
         id,
-        tier: Tier::VmContainer,
+        kind: NodeKind::Virtual,
         image: Some(image.to_string()),
         client,
         vm: Some(Vm { child, dir }),
@@ -287,7 +289,11 @@ fn find_ovmf() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> Result<String> {
+pub async fn build_disk_image(
+    client: &Client,
+    data_dir: &Path,
+    guest_bin: &Path,
+) -> Result<String> {
     let guest_version = guest_protocol_version(guest_bin)?;
     if guest_version != swing_core::VERSION {
         bail!(
@@ -301,7 +307,7 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
     std::fs::create_dir_all(&images)?;
     let fingerprint = image_fingerprint(guest_bin)?;
     let cache = images.join(format!("{fingerprint}.path"));
-    if let Some(path) = read_cached_image(data_dir, &cache) {
+    if let Some(path) = read_cached_disk_image(data_dir, &cache) {
         tracing::info!(image = %path, "reusing cached image");
         return Ok(path);
     }
@@ -319,11 +325,10 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))?;
         }
     }
-    std::fs::write(workspace.join("default.nix"), IMAGE_NIX)?;
+    std::fs::write(workspace.join("default.nix"), DISK_IMAGE_NIX)?;
 
     let spec = ContainerSpec {
         name: "image-build".into(),
-        tier: Tier::Container,
         network: Network::Unrestricted,
         workspace: Some(workspace.to_string_lossy().to_string()),
         rootfs: None,
@@ -355,13 +360,13 @@ pub async fn build_image(client: &Client, data_dir: &Path, guest_bin: &Path) -> 
     Ok(path)
 }
 
-pub fn cached_image(data_dir: &Path, guest_bin: &Path) -> Option<String> {
+pub fn cached_disk_image(data_dir: &Path, guest_bin: &Path) -> Option<String> {
     if guest_protocol_version(guest_bin).ok()? != swing_core::VERSION {
         return None;
     }
     let fingerprint = image_fingerprint(guest_bin).ok()?;
     let cache = data_dir.join("images").join(format!("{fingerprint}.path"));
-    read_cached_image(data_dir, &cache)
+    read_cached_disk_image(data_dir, &cache)
 }
 
 fn guest_protocol_version(guest_bin: &Path) -> Result<u16> {
@@ -391,7 +396,7 @@ fn image_fingerprint(guest_bin: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"swing-image-cache-v1\0");
     hasher.update(swing_core::VERSION.to_be_bytes());
-    hasher.update(IMAGE_NIX.as_bytes());
+    hasher.update(DISK_IMAGE_NIX.as_bytes());
     for name in ["swing-supervisor", "swing-executor"] {
         let bytes = std::fs::read(guest_bin.join(name))
             .with_context(|| format!("reading guest binary {name}"))?;
@@ -401,7 +406,7 @@ fn image_fingerprint(guest_bin: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn read_cached_image(data_dir: &Path, cache: &Path) -> Option<String> {
+fn read_cached_disk_image(data_dir: &Path, cache: &Path) -> Option<String> {
     let path = std::fs::read_to_string(cache).ok()?.trim().to_string();
     if !path.starts_with("/nix/store/") {
         return None;
@@ -461,7 +466,7 @@ async fn build_in_container(client: &Client, container: &str) -> Result<String> 
     }
 }
 
-const IMAGE_NIX: &str = r#"
+const DISK_IMAGE_NIX: &str = r#"
 let
   # Pinned 2026-12-03: nixos-25.11 tip b6018f87da91d19d0ab4cf979885689b469cdd41.
   nixpkgs = builtins.fetchTarball {

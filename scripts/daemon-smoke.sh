@@ -9,7 +9,7 @@ DATA="$(mktemp -d)"
 OUT="$(mktemp)"
 ERR="$(mktemp)"
 
-: "${SWING_IMAGE:?set SWING_IMAGE to a qcow2 file or its store directory}"
+: "${SWING_DISK_IMAGE:?set SWING_DISK_IMAGE to a qcow2 file or its store directory}"
 
 cleanup() {
   if [[ -n "${PID:-}" ]]; then
@@ -42,12 +42,12 @@ run() {
 echo "swing Nix daemon smoke test"
 
 say "boot VM"
-PLACE="$(post /api/places "{\"tier\":\"vm_container\",\"image\":\"$SWING_IMAGE\"}")"
-PLACE_ID="$(printf '%s' "$PLACE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-[[ -n "$PLACE_ID" ]] || fail "no place id"
+NODE="$(post /api/nodes "{\"kind\":\"virtual\",\"image\":\"$SWING_DISK_IMAGE\"}")"
+NODE_ID="$(printf '%s' "$NODE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[[ -n "$NODE_ID" ]] || fail "no node id"
 
 say "create container"
-CID="$(post "/api/places/$PLACE_ID/containers" '{"name":"daemon"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+CID="$(post "/api/nodes/$NODE_ID/containers" '{"name":"daemon"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [[ -n "$CID" ]] || fail "no container"
 
 say "container runs unprivileged"
@@ -85,6 +85,6 @@ printf '%s' "$BYPASS" | grep -q BUILD_FAIL && say "daemon rejected the untrusted
 
 say "cleanup"
 curl -fsS -X DELETE -H "$AUTH" "$BASE/api/containers/$CID" >/dev/null
-curl -fsS -X DELETE -H "$AUTH" "$BASE/api/places/$PLACE_ID" >/dev/null
+curl -fsS -X DELETE -H "$AUTH" "$BASE/api/nodes/$NODE_ID" >/dev/null
 
 echo "PASS"

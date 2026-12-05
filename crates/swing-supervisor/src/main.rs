@@ -9,8 +9,8 @@ use clap::Parser;
 use swing_channel::Client;
 use swing_core::{
     accept_handshake, now_ms, write_frame, ContainerInfo, ContainerSpec, ContainerStatus,
-    ErrorBody, Frame, FrameReader, Kind, Limits, Network, ReadMode, Request, Response, Role,
-    StoreStatus, TokenNotice,
+    ErrorBody, Frame, FrameReader, Kind, Limits, Network, NodeKind, ReadMode, Request, Response,
+    Role, StoreStatus, TokenNotice,
 };
 use swing_store::Layout;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -622,9 +622,9 @@ struct SandboxStore {
     session_root: PathBuf,
     /// When set, the guest's own read-only store is bound instead of the session.
     host_store: Option<PathBuf>,
-    /// Guest tier: containers are unprivileged clients of the guest nix-daemon.
+    /// Guest store: containers are unprivileged clients of the guest nix-daemon.
     guest: bool,
-    /// Host tier: run builds without Nix's sandbox (trusted image builds).
+    /// Host store: run builds without Nix's sandbox (trusted image builds).
     no_sandbox: bool,
     nix_bin: Option<String>,
     cacert: Option<String>,
@@ -892,7 +892,11 @@ async fn create_container(
         info: ContainerInfo {
             id: id.clone(),
             name: spec.name.clone(),
-            tier: spec.tier,
+            node_kind: if guest_store {
+                NodeKind::Virtual
+            } else {
+                NodeKind::Physical
+            },
             status: ContainerStatus::Running,
             network: spec.network,
             workspace: workspace_label,
@@ -916,8 +920,8 @@ fn cgroup_dir(id: &str) -> PathBuf {
     PathBuf::from("/sys/fs/cgroup/swing").join(id)
 }
 
-/// Best-effort cgroup v2 limits. The host tier usually cannot create cgroups;
-/// the guest tier runs as root and can.
+/// Best-effort cgroup v2 limits. A physical node usually cannot create cgroups;
+/// a virtual node runs as root and can.
 fn apply_cgroup(id: &str, pid: Option<u32>, limits: &Limits) {
     let root = Path::new("/sys/fs/cgroup/swing");
     if std::fs::create_dir_all(root).is_err() {

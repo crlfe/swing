@@ -6,18 +6,19 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ContainerInfo,
   DirEntry,
-  PlaceInfo,
+  NodeInfo,
+  NodeKind,
   StoreStatus,
   bootstrapStore,
-  buildImage,
+  buildDiskImage,
   createContainer,
-  currentImage,
-  createVm,
-  deletePlace,
+  createVirtualNode,
+  currentDiskImage,
+  deleteNode,
   destroyContainer,
   listContainers,
   listDir,
-  listPlaces,
+  listNodes,
   mkdir,
   promote,
   readFile,
@@ -25,7 +26,7 @@ import {
   runCommand,
   startAgent,
   storeStatus,
-  tierLabel,
+  nodeKindLabel,
   writeFile,
 } from "./api";
 
@@ -44,14 +45,14 @@ function bytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function tierBadge(tier: ContainerInfo["tier"]) {
-  const cls = tier === "vm_container" ? "badge badge-strong" : "badge";
-  return <span class={cls}>{tierLabel(tier)}</span>;
+function nodeKindBadge(kind: NodeKind) {
+  const cls = kind === "virtual" ? "badge badge-strong" : "badge";
+  return <span class={cls}>{nodeKindLabel(kind)}</span>;
 }
 
 export function App() {
-  const [places, setPlaces] = useState<PlaceInfo[]>([]);
-  const [place, setPlace] = useState("host");
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [node, setNode] = useState("host");
   const [containers, setContainers] = useState<ContainerInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [newName, setNewName] = useState("demo");
@@ -64,12 +65,12 @@ export function App() {
     () => containers.find((c) => c.id === selected) ?? null,
     [containers, selected],
   );
-  const currentPlace = places.find((p) => p.id === place) ?? null;
+  const currentNode = nodes.find((p) => p.id === node) ?? null;
 
   async function refresh() {
     try {
-      const [ps, cs] = await Promise.all([listPlaces(), listContainers(place)]);
-      setPlaces(ps);
+      const [ns, cs] = await Promise.all([listNodes(), listContainers(node)]);
+      setNodes(ns);
       setContainers(cs);
       setRefreshError(null);
       setSelected((prev) =>
@@ -85,13 +86,13 @@ export function App() {
     const timer = setInterval(refresh, 4000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [place, tick]);
+  }, [node, tick]);
 
   async function onCreate(e: Event) {
     e.preventDefault();
     setActionError(null);
     try {
-      const info = await createContainer(place, newName);
+      const info = await createContainer(node, newName);
       setSelected(info.id);
       setTick((n) => n + 1);
     } catch (e) {
@@ -110,12 +111,12 @@ export function App() {
     }
   }
 
-  async function onDestroyPlace(id: string) {
-    if (!confirm(`Destroy place ${id}?`)) return;
+  async function onDestroyNode(id: string) {
+    if (!confirm(`Destroy node ${id}?`)) return;
     setActionError(null);
     try {
-      await deletePlace(id);
-      if (place === id) setPlace("host");
+      await deleteNode(id);
+      if (node === id) setNode("host");
       setTick((n) => n + 1);
     } catch (e) {
       setActionError(String(e));
@@ -135,29 +136,29 @@ export function App() {
       {error && <div class="error">{error}</div>}
 
       <StorePanel />
-      <VmPanel
+      <VirtualNodePanel
         onCreated={(p) => {
-          setPlace(p.id);
+          setNode(p.id);
           setTick((n) => n + 1);
         }}
       />
 
       <div class="columns">
         <aside class="panel">
-          <h2>Places</h2>
+          <h2>Nodes</h2>
           <ul class="list">
-            {places.map((p) => (
+            {nodes.map((p) => (
               <li
                 key={p.id}
-                class={p.id === place ? "selected" : ""}
-                onClick={() => setPlace(p.id)}
+                class={p.id === node ? "selected" : ""}
+                onClick={() => setNode(p.id)}
               >
                 <div class="row spread">
                   <strong>{p.id === "host" ? "host" : p.id.slice(0, 8)}</strong>
-                  {tierBadge(p.tier)}
+                  {nodeKindBadge(p.kind)}
                 </div>
                 {p.id !== "host" && (
-                  <button class="link" onClick={() => onDestroyPlace(p.id)}>
+                  <button class="link" onClick={() => onDestroyNode(p.id)}>
                     destroy
                   </button>
                 )}
@@ -183,7 +184,7 @@ export function App() {
               >
                 <div class="row spread">
                   <strong>{c.name}</strong>
-                  {tierBadge(c.tier)}
+                  {nodeKindBadge(c.node_kind)}
                 </div>
                 <div class="muted small">
                   {c.status} · {c.id.slice(0, 8)}
@@ -191,7 +192,7 @@ export function App() {
               </li>
             ))}
             {containers.length === 0 && (
-              <li class="muted">No containers in this place.</li>
+              <li class="muted">No containers in this node.</li>
             )}
           </ul>
           {selectedInfo && (
@@ -210,12 +211,12 @@ export function App() {
           ) : (
             <div class="stack">
               <div class="row spread">
-                <h2>{place === "host" ? "Host place" : `VM ${place.slice(0, 8)}`}</h2>
-                {currentPlace && tierBadge(currentPlace.tier)}
+                <h2>{node === "host" ? "Host node" : `Virtual node ${node.slice(0, 8)}`}</h2>
+                {currentNode && nodeKindBadge(currentNode.kind)}
               </div>
               <p class="muted">
                 {containers.length === 0
-                  ? "No containers in this place yet. Create one to get started."
+                  ? "No containers in this node yet. Create one to get started."
                   : "Select a container from the sidebar."}
               </p>
               {containers.length === 0 && (
@@ -228,7 +229,7 @@ export function App() {
                     />
                     <button type="submit">Create container</button>
                   </form>
-                  {currentPlace?.tier === "vm_container" && (
+                  {currentNode?.kind === "virtual" && (
                     <p class="muted small">
                       Select the new container, then use the Agent button in its
                       terminal card to launch opencode.
@@ -307,13 +308,13 @@ function StorePanel() {
   );
 }
 
-function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
+function VirtualNodePanel({ onCreated }: { onCreated: (p: NodeInfo) => void }) {
   const [image, setImage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
-    currentImage()
+    currentDiskImage()
       .then((cached) => {
         if (cached) setImage(cached);
       })
@@ -322,9 +323,9 @@ function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
 
   async function build() {
     setBusy("build");
-    setNote("Building the NixOS image; this can take several minutes…");
+    setNote("Building the NixOS disk image; this can take several minutes…");
     try {
-      const result = await buildImage();
+      const result = await buildDiskImage();
       setImage(result);
       setNote(`built ${result}`);
     } catch (e) {
@@ -337,9 +338,9 @@ function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
   async function boot() {
     if (!image) return;
     setBusy("boot");
-    setNote("Booting VM…");
+    setNote("Booting virtual node…");
     try {
-      const p = await createVm(image);
+      const p = await createVirtualNode(image);
       setNote(`started ${p.id}`);
       onCreated(p);
     } catch (e) {
@@ -353,7 +354,7 @@ function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
     <section class="panel store-panel">
       <div class="row spread">
         <div>
-          <h2>VM place</h2>
+          <h2>Virtual node</h2>
           <span class="muted small">
             qcow2 from the store, no network interface
           </span>
@@ -368,10 +369,10 @@ function VmPanel({ onCreated }: { onCreated: (p: PlaceInfo) => void }) {
             onInput={(e) => setImage((e.target as HTMLInputElement).value)}
           />
           <button onClick={build} disabled={busy !== null}>
-            {busy === "build" ? "Building…" : "Build image"}
+            {busy === "build" ? "Building…" : "Build disk image"}
           </button>
           <button onClick={boot} disabled={busy !== null || !image}>
-            {busy === "boot" ? "Booting…" : "Boot VM"}
+            {busy === "boot" ? "Booting…" : "Boot virtual node"}
           </button>
         </div>
       </div>
@@ -385,11 +386,11 @@ function ContainerView({ info }: { info: ContainerInfo }) {
       <div class="row spread">
         <h2>{info.name}</h2>
         <div class="row">
-          {tierBadge(info.tier)}
+          {nodeKindBadge(info.node_kind)}
           <span class="badge">{info.network}</span>
         </div>
       </div>
-      <PtyTerminal id={info.id} agent={info.tier === "vm_container"} />
+      <PtyTerminal id={info.id} agent={info.node_kind === "virtual"} />
       <Terminal id={info.id} />
       <Promote id={info.id} />
       <FileBrowser id={info.id} />
@@ -596,7 +597,7 @@ function PtyTerminal({ id, agent }: { id: string; agent: boolean }) {
             connect("opencode --standalone");
           }}
           disabled={status === "connecting" || !agent}
-          title={agent ? undefined : "Agent is only available in VM containers"}
+          title={agent ? undefined : "Agent is only available in virtual-node containers"}
         >
           Agent (opencode)
         </button>

@@ -198,7 +198,7 @@ JSON='content-type: application/json'
 PORT="${BASE##*:}"
 
 say "create a host container"
-CID="$(id_of "$(post /api/places/host/containers '{"name":"share-smoke"}')")"
+CID="$(id_of "$(post /api/nodes/host/containers '{"name":"share-smoke"}')")"
 [[ -n "$CID" ]] || fail "container was not created"
 
 say "install the test servers"

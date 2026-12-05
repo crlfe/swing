@@ -9,7 +9,7 @@ DATA="$(mktemp -d)"
 OUT="$(mktemp)"
 ERR="$(mktemp)"
 
-: "${SWING_IMAGE:?set SWING_IMAGE to a qcow2 file or its store directory}"
+: "${SWING_DISK_IMAGE:?set SWING_DISK_IMAGE to a qcow2 file or its store directory}"
 
 cleanup() {
   if [[ -n "${PID:-}" ]]; then
@@ -37,13 +37,13 @@ post() { curl -fsS -H "$AUTH" -H "$J" -d "$2" "$BASE$1"; }
 echo "swing M3 smoke test"
 
 say "boot VM"
-PLACE="$(post /api/places "{\"tier\":\"vm_container\",\"image\":\"$SWING_IMAGE\"}")"
-PLACE_ID="$(printf '%s' "$PLACE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-[[ -n "$PLACE_ID" ]] || fail "no place id"
+NODE="$(post /api/nodes "{\"kind\":\"virtual\",\"image\":\"$SWING_DISK_IMAGE\"}")"
+NODE_ID="$(printf '%s' "$NODE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[[ -n "$NODE_ID" ]] || fail "no node id"
 
 say "create two containers"
-A="$(post "/api/places/$PLACE_ID/containers" '{"name":"project-a"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-B="$(post "/api/places/$PLACE_ID/containers" '{"name":"project-b"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+A="$(post "/api/nodes/$NODE_ID/containers" '{"name":"project-a"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+B="$(post "/api/nodes/$NODE_ID/containers" '{"name":"project-b"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [[ -n "$A" && -n "$B" ]] || fail "containers were not created"
 
 say "container A writes a file"
@@ -66,6 +66,6 @@ say "only loopback is present"
 say "destroy"
 curl -fsS -X DELETE -H "$AUTH" "$BASE/api/containers/$A" >/dev/null
 curl -fsS -X DELETE -H "$AUTH" "$BASE/api/containers/$B" >/dev/null
-curl -fsS -X DELETE -H "$AUTH" "$BASE/api/places/$PLACE_ID" >/dev/null
+curl -fsS -X DELETE -H "$AUTH" "$BASE/api/nodes/$NODE_ID" >/dev/null
 
 echo "PASS"

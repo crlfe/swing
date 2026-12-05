@@ -10,18 +10,18 @@ pub enum Event {
     BootstrapFinished {
         store_entries: u64,
     },
-    PlaceCreated {
-        place: String,
-        tier: String,
+    NodeCreated {
+        node: String,
+        kind: String,
     },
-    PlaceExited {
-        place: String,
+    NodeExited {
+        node: String,
         status: String,
     },
     ContainerCreated {
         container: String,
-        place: String,
-        tier: String,
+        node: String,
+        node_kind: String,
     },
     ContainerExited {
         container: String,

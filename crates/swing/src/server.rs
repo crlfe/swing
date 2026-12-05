@@ -25,13 +25,13 @@ use serde_json::json;
 use swing_channel::RequestError;
 use swing_core::{
     ContainerInfo, ContainerSpec, DirEntry, ErrorBody, Event, ExecRequest, Frame, FsOp, FsResult,
-    Kind, Request, Response as CoreResponse, StoreStatus, StreamData, TerminalSize, Tier,
+    Kind, NodeKind, Request, Response as CoreResponse, StoreStatus, StreamData, TerminalSize,
 };
 use tokio::sync::{broadcast, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
 
-use crate::places::{self, Place, PlaceInfo};
+use crate::nodes::{self, Node, NodeInfo};
 use crate::supervisor_client::Client;
 
 pub const COOKIE_NAME: &str = "swing_session";
@@ -43,7 +43,7 @@ pub struct AppState {
     pub log: Arc<Mutex<Vec<Event>>>,
     pub data_dir: PathBuf,
     pub version: &'static str,
-    pub places: Arc<Mutex<Vec<Place>>>,
+    pub nodes: Arc<Mutex<Vec<Node>>>,
     pub containers: Arc<Mutex<HashMap<String, String>>>,
     pub model_proxies: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub shares: Arc<Mutex<HashMap<String, AppShare>>>,
@@ -189,10 +189,10 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/api/health", get(health))
         .route("/api/events", get(events))
-        .route("/api/places", get(list_places).post(create_place))
-        .route("/api/places/{id}", delete(delete_place))
+        .route("/api/nodes", get(list_nodes).post(create_node))
+        .route("/api/nodes/{id}", delete(delete_node))
         .route(
-            "/api/places/{id}/containers",
+            "/api/nodes/{id}/containers",
             get(list_containers).post(create_container),
         )
         .route("/api/containers/{id}", delete(destroy_container))
@@ -213,8 +213,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bootstrap", post(bootstrap))
         .route("/api/store", get(store_status))
         .route("/api/audit", get(audit))
-        .route("/api/images", post(build_image))
-        .route("/api/images/current", get(current_image));
+        .route("/api/disk-images", post(build_disk_image))
+        .route("/api/disk-images/current", get(current_disk_image));
 
     let static_dir = web_dist_of();
     if static_dir.is_dir() {
@@ -262,11 +262,11 @@ async fn fallback_html() -> impl IntoResponse {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let places = state.places.lock().await;
+    let nodes = state.nodes.lock().await;
     Json(json!({
         "status": "ok",
         "version": state.version,
-        "places": places.len(),
+        "nodes": nodes.len(),
     }))
 }
 
@@ -571,8 +571,8 @@ async fn create_share(
             "port must be between 1 and 65535",
         ));
     }
-    let place = container_place(&state, &id).await?;
-    let _ = place_client(&state, &place).await?;
+    let node = container_node(&state, &id).await?;
+    let _ = node_client(&state, &node).await?;
 
     let host = loop {
         let label = uuid::Uuid::new_v4().simple().to_string();
@@ -683,25 +683,25 @@ async fn auth(State(state): State<AppState>, req: HttpRequest, next: Next) -> Re
     }
 }
 
-async fn place_client(state: &AppState, place_id: &str) -> Result<Client, ApiError> {
-    let places = state.places.lock().await;
-    places
+async fn node_client(state: &AppState, node_id: &str) -> Result<Client, ApiError> {
+    let nodes = state.nodes.lock().await;
+    nodes
         .iter()
-        .find(|p| p.id == place_id)
+        .find(|p| p.id == node_id)
         .map(|p| p.client.clone())
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such place"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such node"))
 }
 
-async fn place_tier(state: &AppState, place_id: &str) -> Result<Tier, ApiError> {
-    let places = state.places.lock().await;
-    places
+async fn node_kind(state: &AppState, node_id: &str) -> Result<NodeKind, ApiError> {
+    let nodes = state.nodes.lock().await;
+    nodes
         .iter()
-        .find(|p| p.id == place_id)
-        .map(|p| p.tier)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such place"))
+        .find(|p| p.id == node_id)
+        .map(|p| p.kind)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such node"))
 }
 
-async fn container_place(state: &AppState, container: &str) -> Result<String, ApiError> {
+async fn container_node(state: &AppState, container: &str) -> Result<String, ApiError> {
     state
         .containers
         .lock()
@@ -712,44 +712,44 @@ async fn container_place(state: &AppState, container: &str) -> Result<String, Ap
 }
 
 async fn container_client(state: &AppState, container: &str) -> Result<Client, ApiError> {
-    let place = container_place(state, container).await?;
-    place_client(state, &place).await
+    let node = container_node(state, container).await?;
+    node_client(state, &node).await
 }
 
-async fn list_places(State(state): State<AppState>) -> Json<Vec<PlaceInfo>> {
-    let places = state.places.lock().await;
-    Json(places.iter().map(|p| p.info()).collect())
+async fn list_nodes(State(state): State<AppState>) -> Json<Vec<NodeInfo>> {
+    let nodes = state.nodes.lock().await;
+    Json(nodes.iter().map(|p| p.info()).collect())
 }
 
 #[derive(Deserialize)]
-struct CreatePlaceRequest {
-    tier: Tier,
+struct CreateNodeRequest {
+    kind: NodeKind,
     image: Option<String>,
 }
 
-async fn create_place(
+async fn create_node(
     State(state): State<AppState>,
-    Json(body): Json<CreatePlaceRequest>,
-) -> Result<Json<PlaceInfo>, ApiError> {
-    match body.tier {
-        Tier::Container => Err(ApiError::new(
+    Json(body): Json<CreateNodeRequest>,
+) -> Result<Json<NodeInfo>, ApiError> {
+    match body.kind {
+        NodeKind::Physical => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "the host place already exists; create a vm place",
+            "the host node already exists; create a virtual node",
         )),
-        Tier::VmContainer => {
+        NodeKind::Virtual => {
             let image = body
                 .image
                 .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "image is required"))?;
-            let place = places::boot_vm(&state.data_dir, &image)
+            let node = nodes::boot_virtual_node(&state.data_dir, &image)
                 .await
                 .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-            let info = place.info();
-            state.places.lock().await.push(place);
+            let info = node.info();
+            state.nodes.lock().await.push(node);
             emit(
                 &state,
-                Event::PlaceCreated {
-                    place: info.id.clone(),
-                    tier: info.tier.as_str().into(),
+                Event::NodeCreated {
+                    node: info.id.clone(),
+                    kind: info.kind.as_str().into(),
                 },
             )
             .await;
@@ -758,30 +758,30 @@ async fn create_place(
     }
 }
 
-async fn delete_place(
+async fn delete_node(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
     if id == "host" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "cannot destroy the host place",
+            "cannot destroy the host node",
         ));
     }
-    let place = {
-        let mut places = state.places.lock().await;
-        let idx = places
+    let node = {
+        let mut nodes = state.nodes.lock().await;
+        let idx = nodes
             .iter()
             .position(|p| p.id == id)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such place"))?;
-        places.remove(idx)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such node"))?;
+        nodes.remove(idx)
     };
 
     let container_ids: Vec<String> = {
         let containers = state.containers.lock().await;
         containers
             .iter()
-            .filter(|(_, place)| **place == id)
+            .filter(|(_, node)| **node == id)
             .map(|(container, _)| container.clone())
             .collect()
     };
@@ -789,15 +789,15 @@ async fn delete_place(
         forget_container(&state, &container).await;
     }
 
-    if let Some(mut vm) = place.vm {
+    if let Some(mut vm) = node.vm {
         let _ = vm.child.kill().await;
         let _ = vm.child.wait().await;
         let _ = std::fs::remove_dir_all(&vm.dir);
     }
     emit(
         &state,
-        Event::PlaceExited {
-            place: id,
+        Event::NodeExited {
+            node: id,
             status: "destroyed".into(),
         },
     )
@@ -807,16 +807,16 @@ async fn delete_place(
 
 async fn list_containers(
     State(state): State<AppState>,
-    UrlPath(place): UrlPath<String>,
+    UrlPath(node): UrlPath<String>,
 ) -> Result<Json<Vec<ContainerInfo>>, ApiError> {
-    let tier = place_tier(&state, &place).await?;
-    let client = place_client(&state, &place).await?;
+    let node_kind = node_kind(&state, &node).await?;
+    let client = node_client(&state, &node).await?;
     match client.request(&Request::ListContainers).await? {
         CoreResponse::Containers(c) => Ok(Json(
             c.into_iter()
                 .filter(|container| !container.internal)
                 .map(|mut container| {
-                    container.tier = tier;
+                    container.node_kind = node_kind;
                     container
                 })
                 .collect(),
@@ -827,33 +827,30 @@ async fn list_containers(
 
 async fn create_container(
     State(state): State<AppState>,
-    UrlPath(place): UrlPath<String>,
+    UrlPath(node): UrlPath<String>,
     Json(mut spec): Json<ContainerSpec>,
 ) -> Result<Json<ContainerInfo>, ApiError> {
-    let tier = place_tier(&state, &place).await?;
-    let client = place_client(&state, &place).await?;
-    // The supervisor only ever creates bwrap containers; the place tier is
-    // what makes it vm+container.
-    spec.tier = Tier::Container;
+    let node_kind = node_kind(&state, &node).await?;
+    let client = node_client(&state, &node).await?;
     if spec.name.trim().is_empty() {
         spec.name = "container".into();
     }
     let resp = client.request(&Request::CreateContainer(spec)).await?;
     match resp {
         CoreResponse::Container(mut info) => {
-            info.tier = tier;
+            info.node_kind = node_kind;
             state
                 .containers
                 .lock()
                 .await
-                .insert(info.id.clone(), place.clone());
+                .insert(info.id.clone(), node.clone());
             if !info.internal {
                 emit(
                     &state,
                     Event::ContainerCreated {
                         container: info.id.clone(),
-                        place: place.clone(),
-                        tier: info.tier.as_str().into(),
+                        node: node.clone(),
+                        node_kind: info.node_kind.as_str().into(),
                     },
                 )
                 .await;
@@ -868,8 +865,8 @@ async fn start_agent(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let place = container_place(&state, &id).await?;
-    if place_tier(&state, &place).await? != Tier::VmContainer {
+    let node = container_node(&state, &id).await?;
+    if node_kind(&state, &node).await? != NodeKind::Virtual {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "the agent proxy is only available in VM containers",
@@ -884,7 +881,7 @@ async fn start_agent(
         proxies.remove(&id);
     }
 
-    let client = place_client(&state, &place).await?;
+    let client = node_client(&state, &node).await?;
     let config = crate::proxy::model::config(std::env::var("OPENCODE_API_KEY").ok());
     let handle = crate::proxy::start(client, id.clone(), config)
         .await
@@ -1111,7 +1108,7 @@ async fn events(
 }
 
 async fn bootstrap(State(state): State<AppState>) -> Result<Json<StoreStatus>, ApiError> {
-    let client = place_client(&state, "host").await?;
+    let client = node_client(&state, "host").await?;
     emit(&state, Event::BootstrapStarted).await;
     let resp = client.request(&Request::Bootstrap).await?;
     match resp {
@@ -1134,7 +1131,7 @@ async fn audit(State(state): State<AppState>) -> Json<Vec<Event>> {
 }
 
 async fn store_status(State(state): State<AppState>) -> Result<Json<StoreStatus>, ApiError> {
-    let client = place_client(&state, "host").await?;
+    let client = node_client(&state, "host").await?;
     match client.request(&Request::StoreStatus).await? {
         CoreResponse::StoreStatus(status) => Ok(Json(status)),
         other => Err(unexpected_response(other)),
@@ -1381,23 +1378,25 @@ async fn send_ws_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>
         .await;
 }
 
-async fn current_image(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn current_disk_image(State(state): State<AppState>) -> Json<serde_json::Value> {
     let image = state
         .guest_bin_dir
         .as_deref()
-        .and_then(|guest| places::cached_image(&state.data_dir, guest));
+        .and_then(|guest| nodes::cached_disk_image(&state.data_dir, guest));
     Json(json!({ "image": image }))
 }
 
-async fn build_image(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn build_disk_image(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let guest_bin = state.guest_bin_dir.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::PRECONDITION_FAILED,
             "guest binaries not found; run scripts/build-guest-bin.sh or set SWING_GUEST_BIN_DIR",
         )
     })?;
-    let client = place_client(&state, "host").await?;
-    let image = places::build_image(&client, &state.data_dir, &guest_bin)
+    let client = node_client(&state, "host").await?;
+    let image = nodes::build_disk_image(&client, &state.data_dir, &guest_bin)
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     Ok(Json(json!({ "image": image })))

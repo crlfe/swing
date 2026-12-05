@@ -3,7 +3,7 @@
 # inside it, run a command, and browse files.
 #
 # Requires bwrap (for the server), /dev/kvm for reasonable boot time, and
-# SWING_IMAGE pointing at a qcow2 file or the store directory containing one.
+# SWING_DISK_IMAGE pointing at a qcow2 file or the store directory containing one.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,7 +12,7 @@ DATA="$(mktemp -d)"
 OUT="$(mktemp)"
 ERR="$(mktemp)"
 
-: "${SWING_IMAGE:?set SWING_IMAGE to a qcow2 file or its store directory}"
+: "${SWING_DISK_IMAGE:?set SWING_DISK_IMAGE to a qcow2 file or its store directory}"
 
 cleanup() {
   if [[ -n "${PID:-}" ]]; then
@@ -48,16 +48,16 @@ fail() { echo "FAIL: $*" >&2; tail -40 "$ERR" >&2; exit 1; }
 
 echo "swing M2 smoke test"
 
-say "boot VM from $SWING_IMAGE"
-PLACE="$(curl -fsS -H "$AUTH" -H "$JSON" \
-  -d "{\"tier\":\"vm_container\",\"image\":\"$SWING_IMAGE\"}" \
-  "$BASE/api/places")"
-PLACE_ID="$(printf '%s' "$PLACE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-[[ -n "$PLACE_ID" ]] || fail "no place id: $PLACE"
+say "boot VM from $SWING_DISK_IMAGE"
+NODE="$(curl -fsS -H "$AUTH" -H "$JSON" \
+  -d "{\"kind\":\"virtual\",\"image\":\"$SWING_DISK_IMAGE\"}" \
+  "$BASE/api/nodes")"
+NODE_ID="$(printf '%s' "$NODE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[[ -n "$NODE_ID" ]] || fail "no node id: $NODE"
 
 say "create a container inside the VM"
 CONTAINER="$(curl -fsS -H "$AUTH" -H "$JSON" -d '{"name":"vm-smoke"}' \
-  "$BASE/api/places/$PLACE_ID/containers")"
+  "$BASE/api/nodes/$NODE_ID/containers")"
 CID="$(printf '%s' "$CONTAINER" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [[ -n "$CID" ]] || fail "no container id: $CONTAINER"
 
@@ -74,6 +74,6 @@ curl -fsS -H "$AUTH" "$BASE/api/containers/$CID/fs/content?path=hello.txt" | gre
 
 say "destroy"
 curl -fsS -X DELETE -H "$AUTH" "$BASE/api/containers/$CID" >/dev/null
-curl -fsS -X DELETE -H "$AUTH" "$BASE/api/places/$PLACE_ID" >/dev/null
+curl -fsS -X DELETE -H "$AUTH" "$BASE/api/nodes/$NODE_ID" >/dev/null
 
 echo "PASS"

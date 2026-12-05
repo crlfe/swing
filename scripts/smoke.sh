@@ -58,12 +58,12 @@ grep -qi 'location: /' "$DATA/headers" || fail "no redirect"
 
 say "create container"
 CREATE="$(curl -fsS -H "$AUTH" -H 'content-type: application/json' \
-  -d '{"name":"smoke"}' "$BASE/api/places/host/containers")"
+  -d '{"name":"smoke"}' "$BASE/api/nodes/host/containers")"
 CID="$(printf '%s' "$CREATE" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [[ -n "$CID" ]] || fail "no container id"
 
 say "list containers"
-curl -fsS -H "$AUTH" "$BASE/api/places/host/containers" | grep -q "$CID" || fail "container missing"
+curl -fsS -H "$AUTH" "$BASE/api/nodes/host/containers" | grep -q "$CID" || fail "container missing"
 
 say "exec"
 OUTPUT="$(curl -fsS -H "$AUTH" -H 'content-type: application/json' \

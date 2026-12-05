@@ -1,20 +1,20 @@
 use serde::{Deserialize, Serialize};
 
-/// Isolation level of a place or container.
+/// Whether containers run directly on a machine or inside a Swing-managed VM.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Tier {
-    /// bwrap only; shares the host kernel. Not an adversarial boundary.
-    Container,
+pub enum NodeKind {
+    /// Containers share the machine kernel. Not an adversarial boundary.
+    Physical,
     /// QEMU microVM with bwrap containers inside.
-    VmContainer,
+    Virtual,
 }
 
-impl Tier {
+impl NodeKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Tier::Container => "container",
-            Tier::VmContainer => "vm+container",
+            NodeKind::Physical => "physical",
+            NodeKind::Virtual => "virtual",
         }
     }
 }
@@ -55,8 +55,6 @@ impl Default for Limits {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ContainerSpec {
     pub name: String,
-    #[serde(default = "default_tier")]
-    pub tier: Tier,
     #[serde(default = "default_network")]
     pub network: Network,
     /// Host path for the writable workspace. The supervisor creates one if absent.
@@ -73,10 +71,6 @@ pub struct ContainerSpec {
     pub internal: bool,
 }
 
-fn default_tier() -> Tier {
-    Tier::Container
-}
-
 fn default_network() -> Network {
     Network::None
 }
@@ -85,10 +79,10 @@ fn default_network() -> Network {
 pub struct ContainerInfo {
     pub id: String,
     pub name: String,
-    pub tier: Tier,
+    pub node_kind: NodeKind,
     pub status: ContainerStatus,
     pub network: Network,
-    /// Workspace name relative to the place's data directory.
+    /// Workspace name relative to the node's data directory.
     pub workspace: String,
     pub pid: Option<u32>,
     pub created_at_ms: u64,
