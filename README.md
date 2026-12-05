@@ -53,9 +53,17 @@ bwrap --ro-bind / / --unshare-all true && echo "bwrap ok"
 
 ## Build
 
+Install the web dependencies once:
+
+```sh
+pnpm --dir web install --frozen-lockfile
+```
+
+Then a normal Cargo build also builds the web assets and static runtime
+binaries:
+
 ```sh
 cargo build
-(cd web && pnpm install && pnpm build)
 ```
 
 For release artifacts, use `./scripts/build-release.sh` instead of
@@ -66,7 +74,7 @@ build user or workspace layout.
 ## Run
 
 ```sh
-target/debug/swing --port 0 --open
+cargo run -- --port 0 --open
 ```
 
 The URL printed at startup contains an access token. Opening it exchanges the
@@ -165,7 +173,7 @@ images, and VM runtime state under `$HOME` as well, source the dev environment:
 source scripts/dev-env.sh      # SWING_DATA_DIR=~/swing-dev
 mkdir -p "$SWING_DATA_DIR"
 PROFILE=release ./scripts/build-guest-bin.sh
-./target/debug/swing --open
+cargo run -- --open
 ```
 
 The `/tmp` directories used by the smoke scripts are only ephemeral test state.

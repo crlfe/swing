@@ -15,19 +15,25 @@ Unprivileged user namespaces must be enabled.
 
 ## 2. Build
 
+Install the web dependencies once:
+
 ```sh
-cargo build
-(cd web && pnpm install && pnpm build)
+pnpm --dir web install --frozen-lockfile
 ```
 
-A normal `cargo build` also rebuilds the embedded runtime binaries and the
-web assets when their inputs change. Use `SWING_SKIP_ASSETS=1` to skip both, or
+Then a normal Cargo build also builds the runtime binaries and web assets:
+
+```sh
+cargo build
+```
+
+Use `SWING_SKIP_ASSETS=1` to skip the runtime and web builds, or
 `SWING_SKIP_GUEST_BUILD=1` / `SWING_SKIP_WEB_BUILD=1` to skip one.
 
 ## 3. Run Swing
 
 ```sh
-target/debug/swing --port 0 --open
+cargo run -- --port 0 --open
 ```
 
 Open the printed URL. It contains an access token; Swing exchanges it
