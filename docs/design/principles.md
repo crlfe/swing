@@ -8,23 +8,25 @@ critiques, not treated as immutable laws.
 Users should always understand whether they are working on:
 
 - the physical node or a virtual node
-- a trusted or semi-trusted environment
+- a semi-trusted or adversarial environment
 - a container with host access or one behind the VM boundary
 
 Isolation is the product. Do not hide it behind a generic “environment” label.
 
-## 2. Use the user's words
+## 2. Use one consistent vocabulary
 
-Prefer:
+Use the working terms in [vocabulary.md](vocabulary.md). In the primary UI,
+prefer:
 
 - “node” when choosing where to run
 - “container” for the sandbox
 - “disk image” for the bootable image
-- “ingress route” or “expose a server” for shared HTTP
-- “model access” or “egress” for the model path
+- “expose a server” for shared HTTP; keep “ingress route” for advanced views
+- “model access” for the model path; keep “egress proxy” for internals
 
 Avoid making users learn protocol or storage terms to complete a task. Internal
-names belong in the internals documentation and advanced views.
+names belong in the internals documentation and advanced views. The terms are
+provisional, so validate them with users before treating them as fixed.
 
 ## 3. Long operations are honest
 

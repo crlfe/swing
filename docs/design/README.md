@@ -11,7 +11,9 @@ It is not user documentation and not implementation architecture.
 
 ## Design process
 
-Swing uses a lightweight two-track loop:
+Swing uses a lightweight five-step loop. Keep the user/design discussion and
+the engineering review separate; park technical constraints instead of letting
+them frame the problem.
 
 1. **Frame** — write the user, goal, scenario, and success criteria in user
    language. No API or component terms.
@@ -31,11 +33,13 @@ Swing uses a lightweight two-track loop:
 | Artifact | Purpose |
 | --- | --- |
 | [`principles.md`](principles.md) | Product/UI principles used in critiques. |
+| [`vocabulary.md`](vocabulary.md) | Working product terms and terms still to validate. |
 | [`users.md`](users.md) | User profiles, context, and needs. |
 | [`jobs.md`](jobs.md) | Jobs-to-be-done and the story-map backbone. |
-| `research/` | Session notes, observations, and findings. |
-| `artifacts/` | Wireframes, prototypes, screenshots, recordings. |
-| `journeys/`, `flows/`, `decisions/` | Created as material appears. |
+| [`research/`](research/README.md) | Session notes, observations, and findings. |
+| [`artifacts/`](artifacts/README.md) | Wireframes, prototypes, screenshots, recordings. |
+| [`decisions/`](decisions/README.md) | Decision records with context and consequences. |
+| `journeys/`, `flows/` | Create the directory when the first journey or flow is drafted. |
 
 Large binary artifacts should live under `artifacts/` and use Git LFS if they
 grow. Markdown remains the canonical record.
@@ -49,8 +53,9 @@ For a small team, one cycle per meaningful UI change is enough:
 - One low-fidelity prototype review.
 - One implementation review against the agreed tasks and states.
 
-The decision owner records the outcome in `decisions/`; the facilitator keeps
-the technical parking lot separate from the user discussion.
+The decision owner records the outcome in `decisions/` using the template
+there; the facilitator keeps the technical parking lot separate from the user
+discussion.
 
 ## Current focus
 
@@ -60,7 +65,7 @@ The alpha UI review should cover:
 - creating and switching between physical and virtual nodes
 - disk-image build progress and failure recovery
 - creating a container and finding the terminal, files, and agent
-- ingress route creation and opening a shared server
+- exposing a server and opening its ingress route
 - long-running jobs, errors, empty states, and destructive actions
 
 The underlying tasks are listed in [`jobs.md`](jobs.md).

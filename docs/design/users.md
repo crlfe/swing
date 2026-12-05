@@ -2,6 +2,7 @@
 
 These are working profiles, not fictional personas. They describe the contexts
 the current product must support and the questions to validate in research.
+The working terms used below are in [vocabulary.md](vocabulary.md).
 
 ## 1. Developer running a project
 
@@ -38,7 +39,7 @@ sandbox, with the model key kept away from the agent.
 - Is “Agent” discoverable and clearly scoped to a container?
 - Does the UI expose the model-access path without exposing the key?
 - Can the user tell the difference between the agent, the container, and the
-  model egress proxy?
+  model access proxy?
 - What happens when the model key is missing or a request fails?
 
 ## 3. Security-conscious operator
@@ -50,7 +51,7 @@ needs. May be the same person as the developer, wearing a different hat.
 - see the isolation boundary before running untrusted code
 - know what a physical-node container can access
 - know that a virtual node has no NIC
-- understand ingress authentication and egress limits
+- understand ingress authentication and what outbound access exists
 - inspect the audit/event stream
 
 **Questions:**
@@ -81,5 +82,5 @@ needs. May be the same person as the developer, wearing a different hat.
   “container”?
 - Do users understand why a disk image is needed before a virtual node?
 - What level of build/boot progress is enough to feel confident?
-- Do users expect ingress routes to be public, LAN-visible, or loopback-only?
+- Do users expect exposed servers to be public, LAN-visible, or loopback-only?
 - How much of the Nix store model does a user need to see?

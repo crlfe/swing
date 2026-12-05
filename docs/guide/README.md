@@ -12,8 +12,8 @@ see [`../internals/`](../internals/README.md) for that.
 - A **virtual node**: a QEMU microVM with no network interface. Containers
   inside it are separated from the host by the hypervisor boundary.
 - Per-container **workspaces**, a managed **Nix store**, an interactive
-  terminal, a file browser, and optional **ingress routes** for HTTP servers
-  (API only today).
+  terminal, a file browser, and optional **exposed HTTP servers** (ingress
+  routes; API only today).
 - An **agent** path that runs OpenCode in a virtual-node container while the
   model API key stays on the host.
 
@@ -25,7 +25,7 @@ container is not an adversarial security boundary.
 - [Quickstart](quickstart.md) — build, run, bootstrap, and create your first
   environment.
 - [Concepts](concepts.md) — nodes, containers, workspaces, stores, disk images,
-  ingress, egress, and the agent.
+  exposed servers, model access, and the agent.
 
 ## Before you start
 
@@ -48,8 +48,8 @@ container operation rather than silently running a weaker sandbox.
   `/dev/kvm`. Their per-container Nix session is writable; the workspace is the
   only persistent project path. Use a virtual node for untrusted code, agents,
   or dependencies.
-- The model API key never enters a container. The host-side egress proxy injects
-  it into model requests.
+- The model API key never enters a container. The host-side model access proxy
+  injects it into model requests.
 - The control plane binds to loopback and authenticates with a startup token.
   The token becomes an `HttpOnly` cookie and is not placed in JavaScript storage.
 

@@ -8,14 +8,15 @@ This directory is organized by audience:
 
 | Path | Audience | Contents |
 | --- | --- | --- |
-| [`guide/`](guide/README.md) | Users | Install, run, and operate Swing. |
-| [`design/`](design/README.md) | Product, design, frontend | User research, journeys, flows, and UI decisions. |
+| [`guide/`](guide/README.md) | Users | Build, run, and operate Swing. |
+| [`design/`](design/README.md) | Product, design, frontend | User research, vocabulary, journeys, flows, and UI decisions. |
 | [`internals/`](internals/README.md) | Contributors | Architecture, protocol, sandboxing, store, and security. |
 
 ## Where to start
 
 - New to Swing: [`guide/quickstart.md`](guide/quickstart.md).
-- Need the vocabulary: [`guide/concepts.md`](guide/concepts.md).
+- Need the product vocabulary: [`design/vocabulary.md`](design/vocabulary.md).
+- Need the implementation concepts: [`guide/concepts.md`](guide/concepts.md).
 - Looking for the architecture: [`internals/architecture.md`](internals/architecture.md).
 - Doing a UI review: [`design/README.md`](design/README.md).
 

@@ -4,10 +4,10 @@ This directory holds task-based observations, not feature requests.
 
 ## Session format
 
-Use one Markdown file per session:
+Use one Markdown file per session in this directory:
 
 ```text
-sessions/YYYY-MM-DD-<topic>.md
+YYYY-MM-DD-<topic>.md
 ```
 
 Suggested fields:
@@ -19,7 +19,7 @@ Suggested fields:
 - Participant role:
 - Build/commit:
 - Tasks:
-- Environment: physical node / virtual node / both
+- Node: physical / virtual / both
 
 ## Observations
 
@@ -49,11 +49,12 @@ Suggested fields:
 - Give participants tasks, not instructions about which control to use.
 - Do not explain the UI during the task; note confusion instead.
 - Separate observations from interpretations.
-- Record the exact words participants use for nodes, containers, images, and
-  ingress.
+- Record the exact words participants use for nodes, containers, disk images,
+  exposed servers, and model access. Compare them with
+  [vocabulary.md](../vocabulary.md).
 - Do not put personal names or sensitive repository content in session notes.
-- Link screenshots or recordings from `../artifacts/` rather than embedding large
-  binaries.
+- Link screenshots or recordings from `../artifacts/` rather than embedding
+  large binaries.
 
 ## Synthesis
 

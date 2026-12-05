@@ -82,10 +82,11 @@ filesystem is the host rootfs or an optional Nix-built **rootfs closure** bound
 at `/`. OCI support would be a separate image acquisition and unpacking
 subsystem.
 
-## Ingress route
+## Expose a server (ingress route)
 
-An **ingress route** exposes one container HTTP port at a random
-`app-<label>.swing.localhost` hostname. The host proxy:
+To **expose a server**, create an **ingress route** for one container HTTP
+port. The route gets a generated `app-<label>.swing.localhost` hostname. The
+host proxy:
 
 - routes by `Host`
 - requires a one-time token exchange for a host-only `HttpOnly` cookie
@@ -95,24 +96,24 @@ An **ingress route** exposes one container HTTP port at a random
 - streams SSE responses
 - tunnels WebSocket upgrades
 
-Ingress is loopback-only and currently HTTP, not HTTPS. The UI panel is still
-pending; the API exists.
+Ingress routes are loopback-only and currently HTTP, not HTTPS. The UI panel is
+still pending; the API exists.
 
-## Egress proxy
+## Model access (egress proxy)
 
-The **egress proxy** is a host-mediated outbound path. Today it is specifically
-the **model egress proxy**: the container's OpenCode points at
-`127.0.0.1:18080`, and the host forwards only model chat requests to OpenCode Go,
-injecting the API key, session header, and user agent.
+**Model access** uses a host-side **egress proxy**. Today that proxy is
+specifically the **model egress proxy**: the container's OpenCode points at
+`127.0.0.1:18080`, and the host forwards only model chat requests to OpenCode
+Go, injecting the API key, session header, and user agent.
 
 This is not general internet egress or an egress filtering policy. Virtual
-nodes have no NIC; the model proxy is the only egress path currently provided.
+nodes have no NIC; the model proxy is the only outbound path currently provided.
 
 ## Agent
 
 The **agent** is OpenCode 2.4.1 running inside a virtual-node container. The
 **Agent** button is available only for virtual-node containers; it starts the
-harness and the host-side model egress proxy. The container sees a dummy local
+harness and the host-side model access proxy. The container sees a dummy local
 endpoint; the real key stays on the host.
 
 ## Control plane

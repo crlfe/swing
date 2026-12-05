@@ -6,7 +6,7 @@ tasks underneath it. The questions are prompts for research, not requirements.
 ## Backbone
 
 1. **Set up Swing**
-2. **Create an environment**
+2. **Create a container**
 3. **Work in a container**
 4. **Run an agent**
 5. **Expose a server**
@@ -25,7 +25,7 @@ tasks underneath it. The questions are prompts for research, not requirements.
 Questions: Is “bootstrap” understandable? Is the token exchange invisible after
 the first open? Does the UI explain why the store is needed?
 
-## 2. Create an environment
+## 2. Create a container
 
 - Choose a physical or virtual node.
 - Create a container.
@@ -58,7 +58,7 @@ browser? Do they know what is writable?
 - Stop it.
 
 Questions: Is the Agent action scoped and explained? Does the user understand
-that the key stays host-side? Is the model egress path visible in failures?
+that the key stays host-side? Is the model access path visible in failures?
 
 ## 5. Expose a server
 
@@ -69,8 +69,8 @@ that the key stays host-side? Is the model egress path visible in failures?
 - Understand that the route is local and authenticated.
 - Remove the route.
 
-Questions: Is “ingress route” the right user term, or should the action be
-“expose a server”? Is the one-time URL behavior clear? What happens when the
+Questions: Is “expose a server” clear, and when should the UI show the term
+“ingress route”? Is the one-time URL behavior clear? What happens when the
 server is not listening?
 
 ## 6. Inspect and recover
@@ -102,4 +102,5 @@ understood? Are ingress routes cleaned up with their container?
 - The physical/virtual distinction is present as badges but not yet explained
   in context.
 - Error boxes now persist until the next action, but recovery guidance is thin.
-- The UI still uses some internal terms in labels and events.
+- The UI still uses some internal terms in labels and events; compare against
+  [vocabulary.md](vocabulary.md).

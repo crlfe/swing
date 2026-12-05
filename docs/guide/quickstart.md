@@ -1,7 +1,7 @@
 # Quickstart
 
 This walks through the current prototype from source to a working agent or
-ingress route. The UI is still evolving; where a control is not exposed yet,
+exposed server. The UI is still evolving; where a control is not exposed yet,
 the API equivalent is noted.
 
 ## 1. Check prerequisites
@@ -84,13 +84,13 @@ OPENCODE_API_KEY=... target/debug/swing --port 0 --open
 ```
 
 Create a container on a virtual node, select it, and click **Agent**. The
-container runs OpenCode and talks to the host-side model egress proxy at
+container runs OpenCode and talks to the host-side model access proxy at
 `127.0.0.1:18080`; the real API key never enters the container.
 
-## 8. Expose an HTTP server through ingress
+## 8. Expose an HTTP server
 
-Ingress currently has an API but no UI panel. Start an HTTP server inside a
-container, then create an ingress route:
+Exposing a server currently has an API but no UI panel. Start an HTTP server
+inside a container, then create an ingress route:
 
 ```sh
 curl -X POST \
