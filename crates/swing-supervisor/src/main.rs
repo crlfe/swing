@@ -750,6 +750,7 @@ async fn create_container(
 
     let runtime_dir = data_dir.join("run").join(&id);
     create_private_dir(&runtime_dir)?;
+    let executor_log = runtime_dir.join("executor.log");
     let bin_dir = runtime_dir.join("bin");
     create_private_dir(&bin_dir)?;
     let runtime_executor = bin_dir.join("swing-executor");
@@ -838,7 +839,13 @@ async fn create_container(
     let (client_stream, child_stream) =
         tokio::net::UnixStream::pair().context("creating the executor channel")?;
     let mut child = if args.unsafe_direct {
-        spawn_direct(&args.executor, &workspace, &store, child_stream)?
+        spawn_direct(
+            &args.executor,
+            &workspace,
+            &store,
+            child_stream,
+            &executor_log,
+        )?
     } else {
         spawn_bwrap(
             &runtime_dir,
@@ -847,6 +854,7 @@ async fn create_container(
             spec.network,
             &store,
             child_stream,
+            &executor_log,
         )?
     };
 
@@ -861,11 +869,17 @@ async fn create_container(
         Ok(Ok(client)) => client,
         Ok(Err(e)) => {
             let _ = child.kill().await;
-            return Err(e).context("executor handshake failed");
+            bail!(
+                "executor handshake failed: {e:#}{}",
+                executor_log_detail(&executor_log)
+            );
         }
         Err(_) => {
             let _ = child.kill().await;
-            bail!("timed out waiting for the executor handshake");
+            bail!(
+                "timed out waiting for the executor handshake{}",
+                executor_log_detail(&executor_log)
+            );
         }
     };
 
@@ -894,7 +908,7 @@ async fn create_container(
 
     let info = container.info.clone();
     state.lock().await.insert(id, container);
-    info!(container = %info.id, "container started");
+    info!(container = %info.id, log = %executor_log.display(), "container started");
     Ok(info)
 }
 
@@ -946,6 +960,7 @@ fn spawn_direct(
     workspace: &Path,
     store: &SandboxStore,
     control: tokio::net::UnixStream,
+    log_path: &Path,
 ) -> Result<Child> {
     let mut cmd = Command::new(executor);
     cmd.env_clear()
@@ -955,6 +970,7 @@ fn spawn_direct(
     if let Some(bin) = &store.nix_bin {
         cmd.env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", bin));
     }
+    configure_executor_log(&mut cmd, log_path)?;
     swing_channel::fd::pass_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd
         .spawn()
@@ -1028,6 +1044,7 @@ fn spawn_bwrap(
     network: Network,
     store: &SandboxStore,
     control: tokio::net::UnixStream,
+    log_path: &Path,
 ) -> Result<Child> {
     let mut cmd = Command::new("bwrap");
     cmd.arg("--unshare-all")
@@ -1181,10 +1198,40 @@ fn spawn_bwrap(
         cmd.uid(1000).gid(1000);
     }
 
+    configure_executor_log(&mut cmd, log_path)?;
     swing_channel::fd::pass_as_3(&mut cmd, control.as_raw_fd());
     let child = cmd.kill_on_drop(true).spawn().context("starting bwrap")?;
     drop(control);
     Ok(child)
+}
+
+fn configure_executor_log(cmd: &mut Command, path: &Path) -> Result<()> {
+    let log = std::fs::File::create(path)
+        .with_context(|| format!("creating executor log {}", path.display()))?;
+    let err = log
+        .try_clone()
+        .with_context(|| format!("duplicating executor log {}", path.display()))?;
+    cmd.stdout(log).stderr(err);
+    Ok(())
+}
+
+fn executor_log_detail(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let tail = &bytes[bytes.len().saturating_sub(16 * 1024)..];
+    let text = String::from_utf8_lossy(tail);
+    let text = text.trim_end();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "
+--- executor log ({}) ---
+{text}",
+            path.display()
+        )
+    }
 }
 
 fn chown_recursive(path: &Path, uid: u32, gid: u32) {
