@@ -12,7 +12,7 @@ Two rules:
 
 | Concept | Default term | Notes |
 | --- | --- | --- |
-| Where containers run | **node** | Qualify as **physical node** or **virtual node** when the boundary matters. `host` is the internal id for the local physical node. |
+| Where containers run | **node** | Qualify as **physical node** or **virtual node** when the boundary matters. `host` is the stable ID for the local physical node; the UI labels it **Host**. |
 | The sandbox | **container** | “Sandbox” describes the implementation; do not use it as the name of the security boundary. |
 | Persistent project files | **workspace** | Avoid “volume”, “mount”, and “home” in primary labels. |
 | Bootable VM artifact | **disk image** | “Image” alone is ambiguous; **container image** is a separate, unsupported concept. |

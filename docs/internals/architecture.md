@@ -232,7 +232,7 @@ expires, the executor kills the command it started.
 - Enforces per-container cgroup v2 limits: `pids.max`, `memory.max`,
   `cpu.max`, and an I/O weight. Limits are best-effort: the unprivileged host
   physical node usually cannot create cgroups, while the root virtual node can.
-- Owns container teardown: kill cgroup, unmount overlay, remove runtime dirs.
+- Owns container teardown: kill the cgroup and remove runtime dirs.
 - `--die-with-parent` on every bwrap invocation; the supervisor itself exits if
   its channel closes.
 
@@ -415,7 +415,7 @@ agent will use in P2. It is capability-based:
 - Errors carry a stable code (`NotFound`, `NotPermitted`, `IsDirectory`, ...).
 
 The API is served by the executor, so the browser sees the container's actual
-view, including overlay layers.
+view, including its mounted filesystem view.
 
 ## 8. Host control plane
 
@@ -561,7 +561,7 @@ output; no QEMU involved.
 
 **M1 — Bootstrap and store.**
 Download/verify Nix, populate base, network-enabled container, run `nix --version`,
-build a trivial derivation into an overlay, promote it.
+build a trivial derivation into a session store, promote it.
 *Done:* host base store gains the package exactly once; a second promote of the
 same path is rejected; no network is needed for the second container.
 
@@ -589,12 +589,12 @@ store path validation; event folding.
 
 **Integration, no QEMU.**
 - Bootstrap from a local tarball fixture.
-- `nix build` in an overlay, promote, verify base is unchanged on a rejected
+- `nix build` in a session store, promote, verify base is unchanged on a rejected
   promote.
 - Filesystem round-trip and path-escape attempts.
 - Network isolation: a container without `--share-net` cannot reach the host.
 - Exec timeout terminates the running command.
-- Killing `swing` leaves no bwrap or overlay processes.
+- Killing `swing` leaves no bwrap, supervisor, or QEMU processes.
 
 **Integration, QEMU.**
 - A virtual node boots from a promoted image with no NIC.

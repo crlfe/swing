@@ -9,11 +9,11 @@ see [`../internals/`](../internals/README.md) for that.
 - A **physical node**: containers running directly on your machine's kernel.
   Useful for semi-trusted development, local inference, and bootstrapping.
   This is not an adversarial security boundary.
-- A **virtual node**: a QEMU microVM with no network interface. Containers
+- A **virtual node**: an isolated virtual machine with no network interface. Containers
   inside it are separated from the host by the hypervisor boundary.
 - Per-container **workspaces**, a managed **Nix store**, an interactive
-  terminal, a file browser, and optional **exposed HTTP servers** (ingress
-  routes; API only today).
+  terminal, a file browser, and optional **exposed HTTP servers** (API only
+  today).
 - An **agent** path that runs OpenCode in a virtual-node container while the
   model API key stays on the host.
 
@@ -41,17 +41,18 @@ container operation rather than silently running a weaker sandbox.
 
 ## Safety notes
 
-- `--unsafe-direct` runs the executor without bwrap. It is for CI and
+- `--unsafe-direct` runs containers without the sandbox. It is for CI and
   environments that cannot create namespaces. It is not a sandbox.
 - Physical-node containers have read-only access to the host toolchain and
   `/etc`, optional unrestricted networking, and selected devices such as
   `/dev/kvm`. Their per-container Nix session is writable; the workspace is the
   only persistent project path. Use a virtual node for untrusted code, agents,
   or dependencies.
-- The model API key never enters a container. The host-side model access proxy
-  injects it into model requests.
-- The control plane binds to loopback and authenticates with a startup token.
-  The token becomes an `HttpOnly` cookie and is not placed in JavaScript storage.
+- The model API key never enters a container. Host-side model access keeps it
+  out of the container and injects it into model requests.
+- Swing's local server binds to loopback and authenticates with a startup
+  token. The token becomes an `HttpOnly` cookie and is not placed in JavaScript
+  storage.
 
 ## Related documentation
 

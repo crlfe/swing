@@ -16,7 +16,7 @@ This directory is organized by audience:
 
 - New to Swing: [`guide/quickstart.md`](guide/quickstart.md).
 - Need the product vocabulary: [`design/vocabulary.md`](design/vocabulary.md).
-- Need the implementation concepts: [`guide/concepts.md`](guide/concepts.md).
+- Need the core concepts: [`guide/concepts.md`](guide/concepts.md).
 - Looking for the architecture: [`internals/architecture.md`](internals/architecture.md).
 - Doing a UI review: [`design/README.md`](design/README.md).
 

@@ -20,8 +20,8 @@ cargo build
 (cd web && pnpm install && pnpm build)
 ```
 
-A normal `cargo build` also rebuilds the static guest binaries and the web
-assets when their inputs change. Use `SWING_SKIP_ASSETS=1` to skip both, or
+A normal `cargo build` also rebuilds the embedded runtime binaries and the
+web assets when their inputs change. Use `SWING_SKIP_ASSETS=1` to skip both, or
 `SWING_SKIP_GUEST_BUILD=1` / `SWING_SKIP_WEB_BUILD=1` to skip one.
 
 ## 3. Run Swing
@@ -50,7 +50,9 @@ Nix tarball, then creates the managed store used by containers.
 API equivalent:
 
 ```sh
-curl -X POST http://swing.localhost:<port>/api/bootstrap
+curl -X POST \
+  -H 'Cookie: swing_session=<token>' \
+  http://swing.localhost:<port>/api/bootstrap
 ```
 
 The API requires the session cookie obtained by opening the printed URL.
@@ -71,9 +73,8 @@ adversarial code.
 2. When it completes, click **Boot virtual node**.
 3. Create a container on the new virtual node.
 
-A virtual node is a QEMU microVM with no NIC. The guest supervisor is reached
-over virtio-serial, and containers inside it sit behind the hypervisor
-boundary.
+A virtual node is an isolated virtual machine with no network interface.
+Containers inside it sit behind the hypervisor boundary.
 
 ## 7. Run the agent
 
@@ -84,30 +85,32 @@ OPENCODE_API_KEY=... target/debug/swing --port 0 --open
 ```
 
 Create a container on a virtual node, select it, and click **Agent**. The
-container runs OpenCode and talks to the host-side model access proxy at
-`127.0.0.1:18080`; the real API key never enters the container.
+container runs OpenCode and uses host-side model access; the real API key never
+enters the container.
 
 ## 8. Expose an HTTP server
 
 Exposing a server currently has an API but no UI panel. Start an HTTP server
-inside a container, then create an ingress route:
+inside a container, then expose it. The API path uses `ingress` for an
+exposed server:
 
 ```sh
 curl -X POST \
+  -H 'Cookie: swing_session=<token>' \
   -H "content-type: application/json" \
   -d '{"port":3000}' \
   http://swing.localhost:<port>/api/containers/<container-id>/ingress
 ```
 
-The response contains a hostname and a one-time URL. Opening it exchanges the
-token for a host-only `HttpOnly` cookie and redirects to the app. SSE responses
-and WebSocket upgrades are tunneled through the host proxy.
+The response contains a local hostname and a one-time URL. Opening it
+authenticates the browser and redirects to the app. SSE and WebSocket
+connections work through the exposed server.
 
 ## 9. Clean up
 
 Destroy containers and virtual nodes from the UI. Destroying a node stops its
-VM and removes its ephemeral overlay; destroying a container stops its bwrap
-sandbox and frees its workspace and runtime state.
+virtual machine and removes its ephemeral disk; destroying a container stops
+it and frees its workspace and runtime state.
 
 ## Next
 
