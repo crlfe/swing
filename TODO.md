@@ -97,10 +97,10 @@ Deferred from the codebase review; none block P2.0.
 - [ ] Add a `Layout::for_place` helper returning `HostSession | GuestStore` to
       make the store-selection logic explicit and avoid repeated bootstrap
       scans.
-- [ ] Add an `expect_response` helper in the HTTP layer to collapse repeated
-      "unexpected response" matches.
-- [ ] Decide whether `Event::StoreWrite`, `Event::ContainerState`, and
-      `Event::ContainerExited` are still planned; emit them or delete them.
+- [x] Add an `unexpected_response` helper in the HTTP layer to collapse
+      repeated "unexpected response" matches.
+- [ ] Decide whether `Event::StoreWrite` and `Event::ContainerExited` are still
+      planned; emit them or delete them.
 - [ ] Decide whether wire-level credit flow control is needed. If not, remove
       `CREDIT_WINDOW` and `Kind::WindowUpdate` and the DESIGN.md reservation.
 - [x] Pin the nixpkgs revision used by image builds and cache the source in the

@@ -170,6 +170,7 @@ The guest image is a NixOS **raw** disk image (GPT, EFI/UKI) containing
 ```sh
 cargo test          # unit tests: protocol framing, path safety, filesystem API
 ./scripts/smoke.sh  # control plane, exec, and file API (safe to run anywhere)
+./scripts/share-smoke.sh  # shared HTTP, SSE, WebSocket, and cookie checks
 ./scripts/m1-smoke.sh  # bootstrap, build, promote, offline read (needs bwrap + network)
 SWING_IMAGE=/path/to/swing.raw ./scripts/m2-smoke.sh  # boot a VM and use it
 SWING_IMAGE=/path/to/swing.raw ./scripts/m3-smoke.sh  # two containers, isolation
@@ -177,7 +178,8 @@ SWING_IMAGE=/path/to/swing.raw ./scripts/m4-redteam.sh  # hardening checks
 SWING_IMAGE=/path/to/swing.raw ./scripts/daemon-smoke.sh  # guest daemon builds
 ```
 
-`smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `m1-smoke.sh`
+`smoke.sh` uses `--unsafe-direct` and needs no QEMU or bwrap. `share-smoke.sh`
+uses the host tier and needs Python 3 for its test servers. `m1-smoke.sh`
 exercises the real sandbox path and downloads Nix on first run.
 
 ## Layout
