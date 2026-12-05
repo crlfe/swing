@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::ContainerStatus;
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -24,10 +22,6 @@ pub enum Event {
         container: String,
         place: String,
         tier: String,
-    },
-    ContainerState {
-        container: String,
-        status: ContainerStatus,
     },
     ContainerExited {
         container: String,
