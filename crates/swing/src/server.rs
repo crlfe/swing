@@ -90,6 +90,13 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+fn unexpected_response(other: CoreResponse) -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("unexpected response {other:?}"),
+    )
+}
+
 impl From<RequestError> for ApiError {
     fn from(e: RequestError) -> Self {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -803,10 +810,7 @@ async fn list_containers(
                 })
                 .collect(),
         )),
-        other => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        other => Err(unexpected_response(other)),
     }
 }
 
@@ -845,10 +849,7 @@ async fn create_container(
             }
             Ok(Json(info))
         }
-        other => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        other => Err(unexpected_response(other)),
     }
 }
 
@@ -942,10 +943,7 @@ async fn fs_call(state: &AppState, container: &str, op: FsOp) -> Result<FsResult
     };
     match resp {
         CoreResponse::Fs(r) => Ok(r),
-        other => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        other => Err(unexpected_response(other)),
     }
 }
 
@@ -1116,10 +1114,7 @@ async fn bootstrap(State(state): State<AppState>) -> Result<Json<StoreStatus>, A
             .await;
             Ok(Json(status))
         }
-        other => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        other => Err(unexpected_response(other)),
     }
 }
 
@@ -1131,10 +1126,7 @@ async fn store_status(State(state): State<AppState>) -> Result<Json<StoreStatus>
     let client = place_client(&state, "host").await?;
     match client.request(&Request::StoreStatus).await? {
         CoreResponse::StoreStatus(status) => Ok(Json(status)),
-        other => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        other => Err(unexpected_response(other)),
     }
 }
 
@@ -1174,10 +1166,7 @@ async fn promote(
             .await;
             Ok(Json(json!({ "promoted": paths })))
         }
-        Ok(other) => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected response {other:?}"),
-        )),
+        Ok(other) => Err(unexpected_response(other)),
         Err(e) => {
             emit(
                 &state,
